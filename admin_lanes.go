@@ -299,9 +299,9 @@ func (a *Admin) partitionSnapshot(ctx context.Context, queueName, part string, l
 	}
 	sort.Strings(pgroups)
 	ps.Groups = pgroups
-	groupsKey := "queue:" + queueName + ":groups"
+	prefs := a.streamPrefs(ctx, queueName)
 	for _, g := range pgroups {
-		if score, err := a.redis.ZScore(ctx, groupsKey, g).Result(); err == nil && nowMs < score {
+		if a.groupBlockUnlockAt(ctx, queueName, g, prefs) > nowMs {
 			ps.GroupBlocked = true
 			break
 		}
@@ -315,16 +315,20 @@ func (a *Admin) partitionSnapshot(ctx context.Context, queueName, part string, l
 // Admission как isAdmissionBlocked: партиция недоступна, если blocked ИЛИ
 // любая из её групп на паузе (даже если встретили её через другую free group).
 func (a *Admin) findOldestReadyTask(ctx context.Context, queueName string, lanes []int, nowMs float64) (*OldestReadyTask, error) {
-	groupsKey := "queue:" + queueName + ":groups"
 	blockedKey := "queue:" + queueName + ":blocked"
+	prefs := a.streamPrefs(ctx, queueName)
 
 	blockedGroups := map[string]struct{}{}
-	if bl, err := a.redis.ZRangeByScore(ctx, groupsKey, &redis.ZRangeBy{
-		Min: "(" + strconv.FormatFloat(nowMs, 'f', -1, 64),
-		Max: "+inf",
-	}).Result(); err == nil {
-		for _, g := range bl {
-			blockedGroups[g] = struct{}{}
+	minBlocked := "(" + strconv.FormatFloat(nowMs, 'f', -1, 64)
+	for _, pref := range prefs {
+		key := "queue:" + queueName + ":" + pref + "groups:blocked"
+		if bl, err := a.redis.ZRangeByScore(ctx, key, &redis.ZRangeBy{
+			Min: minBlocked,
+			Max: "+inf",
+		}).Result(); err == nil {
+			for _, g := range bl {
+				blockedGroups[g] = struct{}{}
+			}
 		}
 	}
 
@@ -356,28 +360,30 @@ func (a *Admin) findOldestReadyTask(ctx context.Context, queueName string, lanes
 
 	for _, qp := range lanes {
 		pref := qpKeyPrefix(qp)
-		// свободные группы: score ≤ now
-		zs, err := a.redis.ZRangeByScoreWithScores(ctx, groupsKey, &redis.ZRangeBy{
-			Min: "-inf",
-			Max: strconv.FormatFloat(nowMs, 'f', -1, 64),
-		}).Result()
+		laneGroupsKey := "queue:" + queueName + ":" + pref + "groups"
+		names, err := a.redis.ZRange(ctx, laneGroupsKey, 0, -1).Result()
 		if err != nil && err != redis.Nil {
 			return nil, err
 		}
-		// если ZSET groups пуст, но есть legacy ready — DefaultGroup
-		if len(zs) == 0 {
+		if len(names) == 0 {
 			readyKey := "queue:" + queueName + ":" + pref + "group:" + DefaultGroup + ":ready"
 			if n, _ := a.redis.ZCard(ctx, readyKey).Result(); n > 0 {
-				zs = []redis.Z{{Member: DefaultGroup, Score: 0}}
+				names = []string{DefaultGroup}
 			}
 		}
-		for _, z := range zs {
-			g, _ := z.Member.(string)
+		for _, g := range names {
 			if g == "" {
 				continue
 			}
+			if _, blocked := blockedGroups[g]; blocked {
+				continue
+			}
 			readyKey := "queue:" + queueName + ":" + pref + "group:" + g + ":ready"
-			parts, err := a.redis.ZRange(ctx, readyKey, 0, -1).Result()
+			// due only: score ≤ now
+			parts, err := a.redis.ZRangeByScore(ctx, readyKey, &redis.ZRangeBy{
+				Min: "-inf",
+				Max: strconv.FormatFloat(nowMs, 'f', -1, 64),
+			}).Result()
 			if err != nil {
 				continue
 			}
@@ -439,6 +445,7 @@ func isPartitionKeyMeta(key, prefix string) bool {
 	switch {
 	case strings.HasSuffix(key, ":priorities"),
 		strings.HasSuffix(key, ":groups"),
+		strings.HasSuffix(key, ":groups:blocked"),
 		strings.HasSuffix(key, ":lock"),
 		strings.HasSuffix(key, ":count"):
 		return true

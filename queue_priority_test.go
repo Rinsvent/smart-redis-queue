@@ -174,10 +174,9 @@ func TestQueue_QueuePriority_LaneTaskSurvivesLegacyGroupCleanup(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, empty)
 
-	// group must stay while qp10 ready still references conn:1
-	score, err := rdb.ZScore(ctx, "queue:test-queue:groups", "conn:1").Result()
+	// каталог qp10 должен сохранить группу, даже если legacy groups уже очищен
+	_, err = rdb.ZScore(ctx, "queue:test-queue:qp10:groups", "conn:1").Result()
 	require.NoError(t, err)
-	_ = score
 
 	time.Sleep(400 * time.Millisecond)
 	again, err := consumer.Get(ctx)

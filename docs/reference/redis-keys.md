@@ -30,7 +30,9 @@
 | `qp{N}:partitions` | SET | Партиции lane qp=N |
 | `qp{N}:partition:{part}:{pp}` | ZSET | Задачи lane qp=N |
 | `qp{N}:partition:{part}:priorities` | ZSET | PartitionPriority в lane |
-| `qp{N}:group:{g}:ready` | ZSET | Ready партиции группы в lane |
+| `qp{N}:group:{g}:ready` | ZSET | Партиции группы в lane; score = nextReadyAt (ms), Get: `-inf..now` |
+| `qp{N}:groups` | ZSET | Каталог групп lane qp=N |
+| `qp{N}:groups:blocked` | ZSET | Блок групп потока qp=N |
 | `partition:{part}:{pp}` | ZSET | Ожидающие задачи (legacy; score = scheduled ms) |
 | `partition:{part}:priorities` | ZSET | PartitionPriority для партиции (legacy) |
 | `priority:{id}` | STRING | PartitionPriority задачи |
@@ -40,8 +42,10 @@
 | `headers:{id}` | HASH | Мета между попытками; чистится на Ack/Remove |
 | `consumers` | SET | ID consumer’ов |
 | `consumer:{cid}:tasks` | HASH | In-progress: taskId → score |
-| `groups` | ZSET | Группы; score ≤ now — свободна |
-| `group:{g}:ready` | ZSET / SET | Ready партиции группы |
+| `groups` | ZSET | Каталог групп legacy (qp=0) |
+| `groups:blocked` | ZSET | Блок групп legacy-потока (qp=0); `BlockGroups` / Reject mass |
+| `group:{g}:ready` | ZSET | Партиции группы (legacy); score = nextReadyAt |
+| `partition:{p}:groups` | SET | Группы партиции (общее) |
 | `blocked` | ZSET | Заблокированные партиции |
 | `debounce:{id}` | STRING | Флаг in-flight debounce |
 | `race:tags:{id}` | SET | `race!` / `race!s!` теги задачи |

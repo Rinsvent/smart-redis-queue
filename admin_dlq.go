@@ -245,18 +245,25 @@ func (a *Admin) enqueuePending(ctx context.Context, queueName, taskID string, sc
 	a.redis.ZAdd(ctx, prioritiesKey, redis.Z{Score: priorityNum, Member: priorityStr})
 	a.redis.SAdd(ctx, "queue:"+queueName+":"+pref+"partitions", partition)
 
-	groupsKey := "queue:" + queueName + ":groups"
+	groupsKey := "queue:" + queueName + ":" + pref + "groups"
 	pgroupsKey := "queue:" + queueName + ":partition:" + partition + ":groups"
 	pgroups, _ := a.redis.SMembers(ctx, pgroupsKey).Result()
 	if len(pgroups) == 0 {
 		pgroups = []string{DefaultGroup}
 		a.redis.SAdd(ctx, pgroupsKey, DefaultGroup)
 	}
+	readyAt := score
+	if bu, err := a.redis.ZScore(ctx, "queue:"+queueName+":blocked", partition).Result(); err == nil && bu > readyAt {
+		readyAt = bu
+	}
 	for _, g := range pgroups {
 		if _, err := a.redis.ZScore(ctx, groupsKey, g).Result(); err == redis.Nil {
 			a.redis.ZAdd(ctx, groupsKey, redis.Z{Score: 0, Member: g})
 		}
-		a.redis.ZAdd(ctx, "queue:"+queueName+":"+pref+"group:"+g+":ready", redis.Z{Score: 0, Member: partition})
+		key := "queue:" + queueName + ":" + pref + "group:" + g + ":ready"
+		if cur, err := a.redis.ZScore(ctx, key, partition).Result(); err == redis.Nil || cur > readyAt {
+			a.redis.ZAdd(ctx, key, redis.Z{Score: readyAt, Member: partition})
+		}
 	}
 	return nil
 }

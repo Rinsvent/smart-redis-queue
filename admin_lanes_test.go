@@ -5,7 +5,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -88,7 +87,7 @@ func TestAdmin_QueueSnapshot_PausedAndOldest(t *testing.T) {
 	assert.True(t, g.HasWork)
 
 	// снять паузу группы
-	require.NoError(t, rdb.ZAdd(ctx, "queue:"+q+":groups", redis.Z{Score: 0, Member: "tok:a"}).Err())
+	require.NoError(t, rdb.ZRem(ctx, "queue:"+q+":groups:blocked", "tok:a").Err())
 
 	snap2, err := admin.QueueSnapshot(ctx, q)
 	require.NoError(t, err)
@@ -120,7 +119,7 @@ func TestAdmin_QueueSnapshot_OldestReady_MultiGroupAdmission(t *testing.T) {
 	require.NotNil(t, snap.OldestReady)
 	assert.Equal(t, "solo", snap.OldestReady.ID, "multi-group chat paused via tok:a must not win via tok:b")
 
-	require.NoError(t, rdb.ZAdd(ctx, "queue:"+q+":groups", redis.Z{Score: 0, Member: "tok:a"}).Err())
+	require.NoError(t, rdb.ZRem(ctx, "queue:"+q+":groups:blocked", "tok:a").Err())
 	snap2, err := admin.QueueSnapshot(ctx, q)
 	require.NoError(t, err)
 	require.NotNil(t, snap2.OldestReady)

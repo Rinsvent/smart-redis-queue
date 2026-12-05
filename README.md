@@ -663,9 +663,9 @@ CI (GitHub Actions) на каждый push/PR в `main`: сборка, `go test 
 - `queue:{name}:consumer:{id}:tasks` — in-flight: `taskId → originalScore`
 - `queue:{name}:tag:{tag}` — SET taskId по тегу
 - `queue:{name}:tags:{taskId}` — SET тегов задачи (для точечной чистки)
-- `queue:{name}:groups` — ZSET групп (`≤now` = свободна, `>now` = блок)
-- `queue:{name}:group:{g}:ready` — ZSET партиций группы (score=0; обход ZRANGE с random index)
-- `queue:{name}:partition:{p}:groups` — SET групп партиции
+- `queue:{name}:groups` / `qp{N}:groups` — каталог групп per-lane; `groups:blocked` / `qp{N}:groups:blocked` — пауза
+- `queue:{name}:group:{g}:ready` — ZSET партиций группы (score = nextReadyAt; Get: `-inf..now`)
+- `queue:{name}:partition:{p}:groups` — SET групп партиции (общее)
 - `queue:{name}:blocked` — ZSET блоков партиций (member=partition → unlockAt ms)
 
 ## Contributing

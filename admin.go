@@ -3,6 +3,7 @@ package redisqueue
 import (
 	"context"
 	"fmt"
+	"path"
 	"sort"
 	"strconv"
 	"strings"
@@ -45,7 +46,7 @@ type PartitionStats struct {
 type GroupStats struct {
 	Name    string
 	Ready   int64   // ZCARD group:g:ready
-	Score   float64 // unlockAt ms; ≤ now → свободна
+	Score   float64 // unlockAt ms из groups:blocked (max по lanes); 0 / ≤ now → свободна
 	Blocked bool
 }
 
@@ -500,35 +501,58 @@ func (a *Admin) nowMs(ctx context.Context) float64 {
 	return nowMs
 }
 
+func (a *Admin) streamPrefs(ctx context.Context, queueName string) []string {
+	prefs := []string{""}
+	zs, err := a.redis.ZRange(ctx, "queue:"+queueName+":priorities", 0, -1).Result()
+	if err != nil {
+		return prefs
+	}
+	for _, s := range zs {
+		prefs = append(prefs, "qp"+s+":")
+	}
+	return prefs
+}
+
+// groupBlockUnlockAt — max unlockAt по {pref}groups:blocked (prefs: legacy "" + qpN:).
+func (a *Admin) groupBlockUnlockAt(ctx context.Context, queueName, group string, prefs []string) float64 {
+	var max float64
+	for _, pref := range prefs {
+		key := "queue:" + queueName + ":" + pref + "groups:blocked"
+		if s, err := a.redis.ZScore(ctx, key, group).Result(); err == nil && s > max {
+			max = s
+		}
+	}
+	return max
+}
+
 func (a *Admin) groupStatsFromZ(ctx context.Context, queueName string, z redis.Z, nowMs float64) GroupStats {
 	name, _ := z.Member.(string)
 	lanes, _ := a.queueLanePriorities(ctx, queueName)
 	ready := a.groupReadyTotal(ctx, queueName, name, lanes)
+	prefs := a.streamPrefs(ctx, queueName)
+	unlock := a.groupBlockUnlockAt(ctx, queueName, name, prefs)
 	return GroupStats{
 		Name:    name,
 		Ready:   ready,
-		Score:   z.Score,
-		Blocked: z.Score > nowMs,
+		Score:   unlock,
+		Blocked: unlock > nowMs,
 	}
 }
 
 // isPartitionBlocked: blocked (partition) или groups score > now.
 func (a *Admin) isPartitionBlocked(ctx context.Context, queueName, partition string) bool {
-	nowMs := float64(time.Now().UnixMilli())
-	if t, err := a.redis.Time(ctx).Result(); err == nil {
-		nowMs = float64(t.UnixMilli())
-	}
+	nowMs := a.nowMs(ctx)
 	blockedKey := "queue:" + queueName + ":blocked"
 	if score, err := a.redis.ZScore(ctx, blockedKey, partition).Result(); err == nil && nowMs < score {
 		return true
 	}
-	groupsKey := "queue:" + queueName + ":groups"
 	groups, _ := a.redis.SMembers(ctx, "queue:"+queueName+":partition:"+partition+":groups").Result()
 	if len(groups) == 0 {
 		groups = []string{DefaultGroup}
 	}
+	prefs := a.streamPrefs(ctx, queueName)
 	for _, g := range groups {
-		if score, err := a.redis.ZScore(ctx, groupsKey, g).Result(); err == nil && nowMs < score {
+		if a.groupBlockUnlockAt(ctx, queueName, g, prefs) > nowMs {
 			return true
 		}
 	}
@@ -571,22 +595,32 @@ func (a *Admin) ListBlockedPartitions(ctx context.Context, queueName string) ([]
 // ListBlockedGroups — группы с score > now (на паузе).
 func (a *Admin) ListBlockedGroups(ctx context.Context, queueName string) ([]GroupStats, error) {
 	nowMs := a.nowMs(ctx)
-	zs, err := a.redis.ZRangeByScoreWithScores(ctx, "queue:"+queueName+":groups", &redis.ZRangeBy{
-		Min: "(" + strconv.FormatFloat(nowMs, 'f', -1, 64),
-		Max: "+inf",
-	}).Result()
-	if err == redis.Nil {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	out := make([]GroupStats, 0, len(zs))
-	for _, z := range zs {
-		gs := a.groupStatsFromZ(ctx, queueName, z, nowMs)
-		if gs.Name == "" {
-			continue
+	prefs := a.streamPrefs(ctx, queueName)
+	seen := make(map[string]GroupStats)
+	minScore := "(" + strconv.FormatFloat(nowMs, 'f', -1, 64)
+	for _, pref := range prefs {
+		key := "queue:" + queueName + ":" + pref + "groups:blocked"
+		zs, err := a.redis.ZRangeByScoreWithScores(ctx, key, &redis.ZRangeBy{Min: minScore, Max: "+inf"}).Result()
+		if err != nil && err != redis.Nil {
+			return nil, err
 		}
+		for _, z := range zs {
+			name, _ := z.Member.(string)
+			if name == "" {
+				continue
+			}
+			gs := a.groupStatsFromZ(ctx, queueName, redis.Z{Member: name, Score: z.Score}, nowMs)
+			if prev, ok := seen[name]; ok {
+				if gs.Score > prev.Score {
+					seen[name] = gs
+				}
+			} else {
+				seen[name] = gs
+			}
+		}
+	}
+	out := make([]GroupStats, 0, len(seen))
+	for _, gs := range seen {
 		out = append(out, gs)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
@@ -601,6 +635,7 @@ type TagStats struct {
 
 // BlockPartition паркует партицию в ZSET blocked на waitTime секунд (как Reject rate-limit).
 // Get не берёт задачи из этой партиции, пока now < unlockAt. Consumer :lock не трогаем.
+// Ready score поднимаем до unlockAt, чтобы idle Get не крутил due-срез.
 func (a *Admin) BlockPartition(ctx context.Context, queueName, partition string, waitTime float64) error {
 	if partition == "" {
 		return fmt.Errorf("partition is required")
@@ -613,85 +648,101 @@ func (a *Admin) BlockPartition(ctx context.Context, queueName, partition string,
 		nowMs = float64(t.UnixMilli())
 	}
 	unlockAt := nowMs + waitTime*1000
-	return a.redis.ZAdd(ctx, "queue:"+queueName+":blocked", redis.Z{
+	if err := a.redis.ZAdd(ctx, "queue:"+queueName+":blocked", redis.Z{
 		Score:  unlockAt,
 		Member: partition,
-	}).Err()
+	}).Err(); err != nil {
+		return err
+	}
+	a.bumpPartitionReadyAt(ctx, queueName, partition, unlockAt)
+	return nil
 }
 
 // UnblockPartition снимает партицию из blocked — воркеры снова могут брать задачи.
+// Ready score сбрасываем в now (Get self-heal'ит до min head).
 func (a *Admin) UnblockPartition(ctx context.Context, queueName, partition string) error {
 	if partition == "" {
 		return fmt.Errorf("partition is required")
 	}
-	return a.redis.ZRem(ctx, "queue:"+queueName+":blocked", partition).Err()
+	if err := a.redis.ZRem(ctx, "queue:"+queueName+":blocked", partition).Err(); err != nil {
+		return err
+	}
+	a.bumpPartitionReadyAt(ctx, queueName, partition, a.nowMs(ctx))
+	return nil
 }
 
-// ListGroups — ZSET groups: total=ZCARD; без фильтра ZRANGE 0..limit-1, с фильтром ZSCAN MATCH до limit.
+// bumpPartitionReadyAt — обновить ready score, если партиция уже member в group ready.
+func (a *Admin) bumpPartitionReadyAt(ctx context.Context, queueName, partition string, readyAt float64) {
+	pgroups, _ := a.redis.SMembers(ctx, "queue:"+queueName+":partition:"+partition+":groups").Result()
+	if len(pgroups) == 0 {
+		pgroups = []string{DefaultGroup}
+	}
+	for _, pref := range a.streamPrefs(ctx, queueName) {
+		for _, g := range pgroups {
+			key := "queue:" + queueName + ":" + pref + "group:" + g + ":ready"
+			if _, err := a.redis.ZScore(ctx, key, partition).Result(); err == nil {
+				_ = a.redis.ZAdd(ctx, key, redis.Z{Score: readyAt, Member: partition}).Err()
+			}
+		}
+	}
+}
+
+// ListGroups — union каталогов {pref}groups (legacy + qp lanes).
+// total — число уникальных имён без фильтра; out — страница ≤limit (с фильтром substr).
 func (a *Admin) ListGroups(ctx context.Context, queueName, substr string, limit int) ([]GroupStats, int, error) {
 	if limit <= 0 || limit > MaxListPartitions {
 		limit = MaxListPartitions
 	}
-	groupsKey := "queue:" + queueName + ":groups"
-	n, err := a.redis.ZCard(ctx, groupsKey).Result()
-	if err != nil && err != redis.Nil {
-		return nil, 0, err
-	}
-	total := int(n)
 	nowMs := a.nowMs(ctx)
-
-	var out []GroupStats
-	if substr == "" {
-		if total == 0 {
-			lanes, _ := a.queueLanePriorities(ctx, queueName)
-			ready := a.groupReadyTotal(ctx, queueName, DefaultGroup, lanes)
-			if ready > 0 {
-				return []GroupStats{{Name: DefaultGroup, Ready: ready}}, 1, nil
-			}
-			return nil, 0, nil
-		}
-		zs, err := a.redis.ZRangeWithScores(ctx, groupsKey, 0, int64(limit-1)).Result()
+	prefs := a.streamPrefs(ctx, queueName)
+	seen := make(map[string]struct{})
+	var all []string
+	for _, pref := range prefs {
+		groupsKey := "queue:" + queueName + ":" + pref + "groups"
+		zs, err := a.redis.ZRange(ctx, groupsKey, 0, -1).Result()
 		if err != nil && err != redis.Nil {
 			return nil, 0, err
 		}
-		out = make([]GroupStats, 0, len(zs))
-		for _, z := range zs {
-			name, _ := z.Member.(string)
+		for _, name := range zs {
 			if name == "" {
 				continue
 			}
-			out = append(out, a.groupStatsFromZ(ctx, queueName, z, nowMs))
-		}
-	} else {
-		match := listMatchGlob(substr)
-		seen := make(map[string]struct{}, limit)
-		out = make([]GroupStats, 0, limit)
-		var cursor uint64
-		for len(out) < limit {
-			keys, next, err := a.redis.ZScan(ctx, groupsKey, cursor, match, scanMatchCount).Result()
-			if err != nil {
-				return nil, 0, err
+			if _, ok := seen[name]; ok {
+				continue
 			}
-			// ZScan returns [member, score, member, score, ...]
-			for i := 0; i+1 < len(keys) && len(out) < limit; i += 2 {
-				name := keys[i]
-				if name == "" {
-					continue
-				}
-				if _, ok := seen[name]; ok {
-					continue
-				}
-				seen[name] = struct{}{}
-				score, _ := strconv.ParseFloat(keys[i+1], 64)
-				out = append(out, a.groupStatsFromZ(ctx, queueName, redis.Z{Member: name, Score: score}, nowMs))
-			}
-			cursor = next
-			if cursor == 0 {
-				break
-			}
+			seen[name] = struct{}{}
+			all = append(all, name)
 		}
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	total := len(all)
+	if total == 0 {
+		lanes, _ := a.queueLanePriorities(ctx, queueName)
+		ready := a.groupReadyTotal(ctx, queueName, DefaultGroup, lanes)
+		if ready > 0 {
+			return []GroupStats{{Name: DefaultGroup, Ready: ready}}, 1, nil
+		}
+		return nil, 0, nil
+	}
+	sort.Strings(all)
+	names := all
+	if substr != "" {
+		pat := listMatchGlob(substr)
+		filtered := make([]string, 0, len(all))
+		for _, name := range all {
+			ok, err := path.Match(pat, name)
+			if err == nil && ok {
+				filtered = append(filtered, name)
+			}
+		}
+		names = filtered
+	}
+	if len(names) > limit {
+		names = names[:limit]
+	}
+	out := make([]GroupStats, 0, len(names))
+	for _, name := range names {
+		out = append(out, a.groupStatsFromZ(ctx, queueName, redis.Z{Member: name, Score: 0}, nowMs))
+	}
 	return out, total, nil
 }
 

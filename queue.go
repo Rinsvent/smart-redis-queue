@@ -464,7 +464,9 @@ type Consumer struct {
 	concurrencyTags             bool // F5: проверка race! в Get / release в Ack·Reject
 	samePartitionBatch          bool
 	extendGroupBlocksOnly       bool
-	dlqMaxSize                  int // дефолт для WithDeadLetter(); 0 = без лимита
+	dlqMaxSize                  int   // дефолт для WithDeadLetter(); 0 = без лимита
+	partitionScanBudget         int   // 0→256; <0 → без лимита на группу в Get
+	lastPartitionBudgetHits     int64 // сколько групп сдались по бюджету в последнем Get
 	middlewares                 []HandlerMiddleware
 	stopPing                    chan struct{}
 	enablePing                  bool // дефолт true; WithPing(false) для gateway
@@ -603,6 +605,17 @@ func (c *Consumer) SetDLQMaxSize(n int) {
 		n = 0
 	}
 	c.dlqMaxSize = n
+}
+
+// SetPartitionScanBudget — макс. tryCollectFromPartition на одну группу за Get (default 256).
+// n == 0 → 256; n < 0 → без лимита. При исчерпании группа пропускается до конца Get.
+func (c *Consumer) SetPartitionScanBudget(n int) {
+	c.partitionScanBudget = n
+}
+
+// LastPartitionBudgetHits — сколько групп сдались по бюджету скана в последнем Get.
+func (c *Consumer) LastPartitionBudgetHits() int64 {
+	return c.lastPartitionBudgetHits
 }
 
 // SetIdempotencyTtl — окно dedupe после успешного Ack: payload:{id} живёт TTL, повторный Publish с тем же ID отклоняется (NX).
@@ -857,6 +870,22 @@ func (c *Consumer) noteRedisFault(err error) {
 	}
 }
 
+const getPartitionBudgetTrailer = "__srq_pbudget__"
+
+func asString(v interface{}) string {
+	switch x := v.(type) {
+	case string:
+		return x
+	case []byte:
+		return string(x)
+	default:
+		if v == nil {
+			return ""
+		}
+		return fmt.Sprint(v)
+	}
+}
+
 // Get получает до prefetchCount задач из очереди и возвращает их разом
 func (c *Consumer) Get(ctx context.Context) ([]*Task, error) {
 	if err := c.waitEmergency(ctx); err != nil {
@@ -871,7 +900,7 @@ func (c *Consumer) Get(ctx context.Context) ([]*Task, error) {
 		bool01(c.checkDeadConsumerLocksOnGet),
 	}
 	args = appendGetRateLimitArgs(args, c.rateLimit)
-	args = append(args, bool01(c.concurrencyTags), bool01(c.samePartitionBatch))
+	args = append(args, bool01(c.concurrencyTags), bool01(c.samePartitionBatch), c.partitionScanBudget)
 
 	result, err := script.Run(ctx, c.redis, []string{}, args...).Result()
 
@@ -881,6 +910,20 @@ func (c *Consumer) Get(ctx context.Context) ([]*Task, error) {
 	}
 
 	results := result.([]interface{})
+	c.lastPartitionBudgetHits = 0
+	if len(results) == 0 {
+		return nil, nil
+	}
+
+	// Трейлер __srq_pbudget__ / hits в хвосте (Lua ASCII).
+	if n := len(results); n >= 2 {
+		if asString(results[n-2]) == getPartitionBudgetTrailer {
+			if hits, err := strconv.ParseInt(asString(results[n-1]), 10, 64); err == nil {
+				c.lastPartitionBudgetHits = hits
+			}
+			results = results[:n-2]
+		}
+	}
 	if len(results) == 0 {
 		return nil, nil
 	}
@@ -1150,8 +1193,9 @@ func appendOpenBlockArgs(args []interface{}, ids []string) []interface{} {
 	return args
 }
 
-// BlockGroups паркует группы на waitTime секунд (без задачи): ZADD group → unlockAt в groups.
-// Get не обходит ready этих групп, пока now < unlockAt.
+// BlockGroups паркует группы на waitTime секунд (без задачи) в legacy-потоке (qp=0):
+// queue:{q}:groups:blocked. Ответы в qpN продолжают идти. Для блока из Reject qp
+// берётся из задачи автоматически.
 func (c *Consumer) BlockGroups(ctx context.Context, waitTime float64, groups ...string) error {
 	return blockGroups(ctx, c.redis, c.queueName, waitTime, c.extendGroupBlocksOnly, groups...)
 }
@@ -1185,6 +1229,7 @@ type ConsumerPool struct {
 	samePartitionBatch          bool
 	extendGroupBlocksOnly       bool
 	dlqMaxSize                  int
+	partitionScanBudget         int
 	middlewares                 []HandlerMiddleware
 	stats                       *StatsSink
 	router                      *ShardRouter
@@ -1295,6 +1340,11 @@ func (p *ConsumerPool) SetDLQMaxSize(n int) {
 	p.dlqMaxSize = n
 }
 
+// SetPartitionScanBudget — см. Consumer.SetPartitionScanBudget.
+func (p *ConsumerPool) SetPartitionScanBudget(n int) {
+	p.partitionScanBudget = n
+}
+
 // Use добавляет middleware вокруг handler (см. Consumer.Use).
 func (p *ConsumerPool) Use(mw ...HandlerMiddleware) {
 	p.middlewares = append(p.middlewares, mw...)
@@ -1349,6 +1399,7 @@ func (p *ConsumerPool) runConsumer(ctx context.Context, wg *sync.WaitGroup, hand
 		c.samePartitionBatch = p.samePartitionBatch
 		c.extendGroupBlocksOnly = p.extendGroupBlocksOnly
 		c.dlqMaxSize = p.dlqMaxSize
+		c.partitionScanBudget = p.partitionScanBudget
 		c.middlewares = p.middlewares
 		c.stats = stats
 		c.statsOwn = false

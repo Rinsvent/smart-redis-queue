@@ -468,7 +468,7 @@ func TestConnectorRateLimitLoad_Head(t *testing.T) {
 	t.Logf("block_group: redis_cpu=%.0fm Ack/s=%.1f Reject/s=%.0f avg_EVAL_us=%.0f",
 		grp.redisCPUMilli, grp.ackPerSec, grp.rejectPerSec, grp.evalUs)
 
-	// Главный сигнал отчёта: холостые Reject и дорогой EVAL, не busy-spin.
+	// Reject-storm: главный сигнал BlockGroups (пустой Get → poll sleep, без idle Reject).
 	if part.rejectPerSec < 50 {
 		t.Fatalf("part_only should idle-Reject a lot, got %.0f/s", part.rejectPerSec)
 	}
@@ -476,15 +476,27 @@ func TestConnectorRateLimitLoad_Head(t *testing.T) {
 		t.Fatalf("block_group should nearly stop idle Reject, got %.0f/s (part=%.0f)",
 			grp.rejectPerSec, part.rejectPerSec)
 	}
-	if part.evalUs < 80 {
-		t.Fatalf("part_only expected expensive EVAL, avg_us=%.0f", part.evalUs)
+	// Absolute: block_group Redis CPU stays well below pre-ready-score part_only (~854m on
+	// the reference machine). Measured post-opt ~209m — keep margin under ~350m.
+	if grp.redisCPUMilli >= 350 {
+		t.Fatalf("block_group Redis CPU should stay low (ready-score + no Reject storm): got %.0fm (want <350)",
+			grp.redisCPUMilli)
 	}
-	if grp.evalUs > part.evalUs*0.35 {
-		t.Fatalf("block_group EVAL should be much cheaper: part=%.0fµs group=%.0fµs",
-			part.evalUs, grp.evalUs)
+	// ready-score must make part_only Get cheap vs historical main (~546µs / ~854m):
+	// residual part cost is mostly Reject storm, not expensive empty-partition scans.
+	if part.evalUs >= 250 {
+		t.Fatalf("part_only EVAL should be cheap after ready-score (hist ~546µs): avg_us=%.0f (want <250)",
+			part.evalUs)
 	}
-	if grp.redisCPUMilli > part.redisCPUMilli*0.5 {
-		t.Fatalf("block_group should cut Redis CPU (with poll on empty): part=%.0fm group=%.0fm",
+	if part.redisCPUMilli >= 500 {
+		t.Fatalf("part_only Redis CPU should drop vs pre-ready-score ~854m: got %.0fm (want <500)",
+			part.redisCPUMilli)
+	}
+	// Group still wins on CPU via fewer Rejects (measured ~209/314≈0.67).
+	// Old grp.evalUs > part.evalUs*0.35 was retired: ready-score equalized Get cost
+	// (both modes ~110µs), so that ratio no longer distinguishes BlockGroups.
+	if grp.redisCPUMilli > part.redisCPUMilli*0.85 {
+		t.Fatalf("block_group should cut Redis CPU via fewer Rejects: part=%.0fm group=%.0fm",
 			part.redisCPUMilli, grp.redisCPUMilli)
 	}
 }
