@@ -59,9 +59,8 @@ if bpCount > 0 then
 end
 
 local taskBase = 4 + bpCount * 2
--- groups: каталог групп (member есть → участвует в обходе Get). Блоки — в {pref}groups:blocked.
+-- Каталог групп per-lane: {pref}groups (mass = "groups"). Блоки — {pref}groups:blocked.
 -- ready score = nextReadyAt (ms): Get берёт только ZRANGEBYSCORE -inf now.
-local groupsKey = "queue:" .. queueName .. ":groups"
 local blockedKey = "queue:" .. queueName .. ":blocked"
 local queuePrioritiesKey = "queue:" .. queueName .. ":priorities"
 
@@ -71,9 +70,14 @@ local function qpPrefix(qp)
 	return "qp" .. tostring(qp) .. ":"
 end
 
-local function ensureGroup(group)
-	if not redis.call('ZSCORE', groupsKey, group) then
-		redis.call('ZADD', groupsKey, 0, group)
+local function laneGroupsKey(pref)
+	return "queue:" .. queueName .. ":" .. pref .. "groups"
+end
+
+local function ensureGroup(pref, group)
+	local gk = laneGroupsKey(pref)
+	if not redis.call('ZSCORE', gk, group) then
+		redis.call('ZADD', gk, 0, group)
 	end
 end
 
@@ -130,7 +134,7 @@ local function setPartitionReadyAt(pref, partition, readyAt)
 	end
 	for gi = 1, #pgroups do
 		local g = pgroups[gi]
-		ensureGroup(g)
+		ensureGroup(pref, g)
 		redis.call('ZADD', "queue:" .. queueName .. ":" .. pref .. "group:" .. g .. ":ready", readyAt, partition)
 	end
 end
@@ -217,14 +221,14 @@ for i = 0, taskCount - 1 do
 			for group in string.gmatch(groupsStr, "[^#]+") do
 				if group ~= "" then
 					hasGroup = true
-					ensureGroup(group)
+					ensureGroup(pref, group)
 					touchGroupReady(pref, group, partitionCode, scheduled)
 					redis.call('SADD', partGroupsKey, group)
 				end
 			end
 		end
 		if not hasGroup then
-			ensureGroup("_default")
+			ensureGroup(pref, "_default")
 			touchGroupReady(pref, "_default", partitionCode, scheduled)
 			redis.call('SADD', partGroupsKey, "_default")
 		end
@@ -469,10 +473,13 @@ redis.call('SET', consumerKey, currentUnix, 'EX', 120)
 local results = {}
 
 -- blocked: ZSET member=partition (ordered Reject). Без preload всего ZSET (O(N) на idle Get).
--- groups — каталог; блоки групп — в {pref}groups:blocked.
+-- Каталог групп per-lane: {pref}groups; блоки — {pref}groups:blocked.
 -- ready score = nextReadyAt; Get обходит только due (score ≤ now). Cleanup expired — в ping.
 local blockedKey = "queue:" .. queueName .. ":blocked"
-local groupsKey = "queue:" .. queueName .. ":groups"
+
+local function laneGroupsKey(pref)
+	return "queue:" .. queueName .. ":" .. pref .. "groups"
+end
 
 local function partitionBlockedUntil(partition)
 	local s = redis.call('ZSCORE', blockedKey, partition)
@@ -506,10 +513,11 @@ local function setPartitionReadyAt(pref, partition, readyAt)
 	if #pgroups == 0 then
 		pgroups = {"_default"}
 	end
+	local gk = laneGroupsKey(pref)
 	for gi = 1, #pgroups do
 		local g = pgroups[gi]
-		if not redis.call('ZSCORE', groupsKey, g) then
-			redis.call('ZADD', groupsKey, 0, g)
+		if not redis.call('ZSCORE', gk, g) then
+			redis.call('ZADD', gk, 0, g)
 		end
 		redis.call('ZADD', "queue:" .. queueName .. ":" .. pref .. "group:" .. g .. ":ready", readyAt, partition)
 	end
@@ -698,22 +706,6 @@ local function isAdmissionBlocked(partition)
 	return false
 end
 
--- shared groups / partition:groups: снимать только если ни legacy, ни qp-lane больше не ссылаются
-local function groupReadyAnywhere(g)
-	if redis.call('ZCARD', "queue:" .. queueName .. ":group:" .. g .. ":ready") > 0 then
-		return true
-	end
-	for qi = 1, #queuePriorities do
-		local qp = tonumber(queuePriorities[qi]) or 0
-		if qp > 0 then
-			if redis.call('ZCARD', "queue:" .. queueName .. ":" .. qpPrefix(qp) .. "group:" .. g .. ":ready") > 0 then
-				return true
-			end
-		end
-	end
-	return false
-end
-
 local function partitionInAnyLane(partition)
 	if redis.call('SISMEMBER', "queue:" .. queueName .. ":partitions", partition) == 1 then
 		return true
@@ -729,27 +721,13 @@ local function partitionInAnyLane(partition)
 	return false
 end
 
--- Группа ещё «жива» в каталоге, если есть ready где-то ИЛИ активный stream-блок.
-local function groupStreamBlocked(g)
-	local s = redis.call('ZSCORE', "queue:" .. queueName .. ":groups:blocked", g)
-	if s and tonumber(s) > now then
-		return true
-	end
-	for qi = 1, #queuePriorities do
-		local qp = tonumber(queuePriorities[qi]) or 0
-		if qp > 0 then
-			s = redis.call('ZSCORE', "queue:" .. queueName .. ":" .. qpPrefix(qp) .. "groups:blocked", g)
-			if s and tonumber(s) > now then
-				return true
-			end
-		end
-	end
-	return false
-end
-
+-- Каталог per-lane: снимаем группу из {currentPref}groups, если в этом lane нет ready
+-- и нет активного блока (другие qp не трогаем).
 local function removePartitionFromIndexes(partition)
 	local partitionsKey = "queue:" .. queueName .. ":" .. currentPref .. "partitions"
 	redis.call('SREM', partitionsKey, partition)
+	local laneCatalog = laneGroupsKey(currentPref)
+	local laneBlocked = "queue:" .. queueName .. ":" .. currentPref .. "groups:blocked"
 	local pgroups = redis.call('SMEMBERS', "queue:" .. queueName .. ":partition:" .. partition .. ":groups")
 	for gi = 1, #pgroups do
 		local g = pgroups[gi]
@@ -757,8 +735,9 @@ local function removePartitionFromIndexes(partition)
 		redis.call('ZREM', readyKey, partition)
 		if redis.call('ZCARD', readyKey) == 0 then
 			redis.call('DEL', readyKey)
-			if not groupReadyAnywhere(g) and not groupStreamBlocked(g) then
-				redis.call('ZREM', groupsKey, g)
+			local bs = redis.call('ZSCORE', laneBlocked, g)
+			if not (bs and tonumber(bs) > now) then
+				redis.call('ZREM', laneCatalog, g)
 			end
 		end
 	end
@@ -975,9 +954,10 @@ local function tryReadyGroup(g)
 	end
 end
 
--- Обход свободных групп в текущем currentPref: ZCOUNT + ZRANGEBYSCORE LIMIT батчами.
+-- Обход групп текущего lane-каталога {currentPref}groups.
 local function collectOneLane()
 	reloadLaneBlockedGroups()
+	local groupsKey = laneGroupsKey(currentPref)
 	for _ = 1, 64 do
 		local n = redis.call('ZCOUNT', groupsKey, '-inf', now)
 		if n == 0 then
@@ -1185,7 +1165,7 @@ if isDebounce then
 		redis.call('ZADD', partitionQueueKey, score, taskId)
 		redis.call('SADD', "queue:" .. queueName .. ":" .. pref .. "partitions", partitionCode)
 		redis.call('ZADD', "queue:" .. queueName .. ":" .. pref .. "partition:" .. partitionCode .. ":priorities", priority, tostring(priority))
-		local groupsKey = "queue:" .. queueName .. ":groups"
+		local groupsKey = "queue:" .. queueName .. ":" .. pref .. "groups"
 		local pgroups = redis.call('SMEMBERS', "queue:" .. queueName .. ":partition:" .. partitionCode .. ":groups")
 		if #pgroups == 0 then
 			pgroups = {"_default"}
@@ -1307,7 +1287,7 @@ redis.call('INCR', rejectCountKey)
 local partitionQueueKey = "queue:" .. queueName .. ":" .. pref .. "partition:" .. partitionCode .. ":" .. priority
 redis.call('ZADD', partitionQueueKey, score, taskId)
 local partitionsKey = "queue:" .. queueName .. ":" .. pref .. "partitions"
-local groupsKey = "queue:" .. queueName .. ":groups"
+local groupsKey = "queue:" .. queueName .. ":" .. pref .. "groups"
 redis.call('SADD', partitionsKey, partitionCode)
 local prioritiesKey = "queue:" .. queueName .. ":" .. pref .. "partition:" .. partitionCode .. ":priorities"
 redis.call('ZADD', prioritiesKey, priority, tostring(priority))
@@ -1315,7 +1295,7 @@ if queuePriority > 0 then
 	redis.call('ZADD', "queue:" .. queueName .. ":priorities", queuePriority, tostring(queuePriority))
 end
 
--- ready score = nextReadyAt (голова / reject unlock). Каталог groups; блок — {pref}groups:blocked.
+-- ready score = nextReadyAt; каталог {pref}groups; блок — {pref}groups:blocked.
 local pgroups = redis.call('SMEMBERS', "queue:" .. queueName .. ":partition:" .. partitionCode .. ":groups")
 if #pgroups == 0 then
 	pgroups = {"_default"}
@@ -1473,9 +1453,8 @@ if not lockAcquired then
     return 1
 end
 
--- Чистка expired партиций в blocked (глобальные группы сами «отпускаются» когда score <= now)
+-- Чистка expired партиций в blocked (каталог groups per-lane; блоки — groups:blocked)
 local blockedKey = "queue:" .. queueName .. ":blocked"
-local groupsKey = "queue:" .. queueName .. ":groups"
 redis.call('ZREMRANGEBYSCORE', blockedKey, '-inf', now)
 -- Stream-scoped блоки групп: legacy + известные qp lanes
 redis.call('ZREMRANGEBYSCORE', "queue:" .. queueName .. ":groups:blocked", '-inf', now)
@@ -1597,10 +1576,11 @@ for i = 1, #consumers do
 			if bu and tonumber(bu) > readyAt then
 				readyAt = tonumber(bu)
 			end
+			local laneCatalog = "queue:" .. queueName .. ":" .. pref .. "groups"
 			for gi = 1, #pgroups do
 				local g = pgroups[gi]
-				if not redis.call('ZSCORE', groupsKey, g) then
-					redis.call('ZADD', groupsKey, 0, g)
+				if not redis.call('ZSCORE', laneCatalog, g) then
+					redis.call('ZADD', laneCatalog, 0, g)
 				end
 				redis.call('ZADD', "queue:" .. queueName .. ":" .. pref .. "group:" .. g .. ":ready", readyAt, part)
 			end
@@ -1694,21 +1674,6 @@ local function qpPrefix(qp)
 end
 
 local queuePrioritiesKey = "queue:" .. queueName .. ":priorities"
-local function groupReadyAnywhere(g)
-	if redis.call('ZCARD', "queue:" .. queueName .. ":group:" .. g .. ":ready") > 0 then
-		return true
-	end
-	local qpris = redis.call('ZRANGE', queuePrioritiesKey, 0, -1)
-	for qi = 1, #qpris do
-		local qp = tonumber(qpris[qi]) or 0
-		if qp > 0 then
-			if redis.call('ZCARD', "queue:" .. queueName .. ":" .. qpPrefix(qp) .. "group:" .. g .. ":ready") > 0 then
-				return true
-			end
-		end
-	end
-	return false
-end
 
 local function partitionInAnyLane(part)
 	if redis.call('SISMEMBER', "queue:" .. queueName .. ":partitions", part) == 1 then
@@ -1733,20 +1698,8 @@ if redis.call('ZCARD', queueKey) == 0 then
 		redis.call('SREM', "queue:" .. queueName .. ":" .. pref .. "partitions", partition)
 		local t = redis.call('TIME')
 		local nowMs = t[1] * 1000 + math.floor(t[2] / 1000)
-		local groupsKey = "queue:" .. queueName .. ":groups"
-		local function groupStreamBlocked(g)
-			local s = redis.call('ZSCORE', "queue:" .. queueName .. ":groups:blocked", g)
-			if s and tonumber(s) > nowMs then return true end
-			local qps = redis.call('ZRANGE', queuePrioritiesKey, 0, -1)
-			for qi = 1, #qps do
-				local qp = tonumber(qps[qi]) or 0
-				if qp > 0 then
-					s = redis.call('ZSCORE', "queue:" .. queueName .. ":qp" .. tostring(qp) .. ":groups:blocked", g)
-					if s and tonumber(s) > nowMs then return true end
-				end
-			end
-			return false
-		end
+		local laneCatalog = "queue:" .. queueName .. ":" .. pref .. "groups"
+		local laneBlocked = "queue:" .. queueName .. ":" .. pref .. "groups:blocked"
 		local pgroups = redis.call('SMEMBERS', "queue:" .. queueName .. ":partition:" .. partition .. ":groups")
 		for gi = 1, #pgroups do
 			local g = pgroups[gi]
@@ -1754,8 +1707,9 @@ if redis.call('ZCARD', queueKey) == 0 then
 			redis.call('ZREM', readyKey, partition)
 			if redis.call('ZCARD', readyKey) == 0 then
 				redis.call('DEL', readyKey)
-				if not groupReadyAnywhere(g) and not groupStreamBlocked(g) then
-					redis.call('ZREM', groupsKey, g)
+				local bs = redis.call('ZSCORE', laneBlocked, g)
+				if not (bs and tonumber(bs) > nowMs) then
+					redis.call('ZREM', laneCatalog, g)
 				end
 			end
 		end
@@ -1818,21 +1772,6 @@ local function qpPrefix(qp)
 end
 
 local queuePrioritiesKey = "queue:" .. queueName .. ":priorities"
-local function groupReadyAnywhere(g)
-	if redis.call('ZCARD', "queue:" .. queueName .. ":group:" .. g .. ":ready") > 0 then
-		return true
-	end
-	local qpris = redis.call('ZRANGE', queuePrioritiesKey, 0, -1)
-	for qi = 1, #qpris do
-		local qp = tonumber(qpris[qi]) or 0
-		if qp > 0 then
-			if redis.call('ZCARD', "queue:" .. queueName .. ":" .. qpPrefix(qp) .. "group:" .. g .. ":ready") > 0 then
-				return true
-			end
-		end
-	end
-	return false
-end
 
 local function partitionInAnyLane(part)
 	if redis.call('SISMEMBER', "queue:" .. queueName .. ":partitions", part) == 1 then
@@ -1889,20 +1828,8 @@ local function removeOne(taskId)
 			redis.call('SREM', "queue:" .. queueName .. ":" .. pref .. "partitions", partition)
 			local t = redis.call('TIME')
 			local nowMs = t[1] * 1000 + math.floor(t[2] / 1000)
-			local groupsKey = "queue:" .. queueName .. ":groups"
-			local function groupStreamBlocked(g)
-				local s = redis.call('ZSCORE', "queue:" .. queueName .. ":groups:blocked", g)
-				if s and tonumber(s) > nowMs then return true end
-				local qps = redis.call('ZRANGE', queuePrioritiesKey, 0, -1)
-				for qi = 1, #qps do
-					local qp = tonumber(qps[qi]) or 0
-					if qp > 0 then
-						s = redis.call('ZSCORE', "queue:" .. queueName .. ":qp" .. tostring(qp) .. ":groups:blocked", g)
-						if s and tonumber(s) > nowMs then return true end
-					end
-				end
-				return false
-			end
+			local laneCatalog = "queue:" .. queueName .. ":" .. pref .. "groups"
+			local laneBlocked = "queue:" .. queueName .. ":" .. pref .. "groups:blocked"
 			local pgroups = redis.call('SMEMBERS', "queue:" .. queueName .. ":partition:" .. partition .. ":groups")
 			for gi = 1, #pgroups do
 				local g = pgroups[gi]
@@ -1910,8 +1837,9 @@ local function removeOne(taskId)
 				redis.call('ZREM', readyKey, partition)
 				if redis.call('ZCARD', readyKey) == 0 then
 					redis.call('DEL', readyKey)
-					if not groupReadyAnywhere(g) and not groupStreamBlocked(g) then
-						redis.call('ZREM', groupsKey, g)
+					local bs = redis.call('ZSCORE', laneBlocked, g)
+					if not (bs and tonumber(bs) > nowMs) then
+						redis.call('ZREM', laneCatalog, g)
 					end
 				end
 			end

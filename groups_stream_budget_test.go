@@ -6,9 +6,39 @@ import (
 	"testing"
 	"time"
 
+	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+// TestQueue_LaneGroupsCatalog_MassNotWalkedInBotLane — mass-группы только в legacy
+// groups; Get в qpN не делает холостой ZCARD ready по ним.
+func TestQueue_LaneGroupsCatalog_MassNotWalkedInBotLane(t *testing.T) {
+	producer, consumer, rdb := setupTestQueue(t)
+	consumer.SetPrefetchCount(1)
+	ctx := context.Background()
+	q := consumer.queueName
+
+	require.NoError(t, producer.Publish(ctx,
+		&Task{ID: "mass-1", Partition: "!m:1", Groups: []string{"camp:1"}, QueuePriority: 0,
+			Payload: []byte("m"), Scheduled: time.Now().Add(-time.Second)},
+		&Task{ID: "bot-1", Partition: "!b:1", Groups: []string{"conn:1"}, QueuePriority: 10000,
+			Payload: []byte("b"), Scheduled: time.Now().Add(-time.Second)},
+	))
+
+	_, err := rdb.ZScore(ctx, "queue:"+q+":groups", "camp:1").Result()
+	require.NoError(t, err, "mass catalog")
+	_, err = rdb.ZScore(ctx, "queue:"+q+":qp10000:groups", "conn:1").Result()
+	require.NoError(t, err, "bot catalog")
+	_, err = rdb.ZScore(ctx, "queue:"+q+":qp10000:groups", "camp:1").Result()
+	require.ErrorIs(t, err, redis.Nil, "camp must not be in bot lane catalog")
+
+	got, err := consumer.Get(ctx)
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	assert.Equal(t, "bot-1", got[0].ID)
+	require.NoError(t, consumer.Ack(ctx, got[0].ID, 0))
+}
 
 // TestQueue_BlockGroups_DoesNotBlockOtherQP — BlockGroups → legacy groups:blocked;
 // ответы бота в qp10000 продолжают идти (prod-паттерн Messenger).

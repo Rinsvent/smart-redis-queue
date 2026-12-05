@@ -18,7 +18,8 @@
 | `headers:{id}` | HASH | Мета между попытками; чистится на Ack/Remove |
 | `consumers` | HASH | Heartbeat consumer’ов |
 | `consumer:{cid}:tasks` | SET | In-progress у consumer |
-| `groups` | ZSET | Каталог групп (member есть → Get обходит); score обычно 0 |
+| `groups` | ZSET | Каталог групп legacy (qp=0); Get обходит только его в mass |
+| `qp{N}:groups` | ZSET | Каталог групп lane qp=N (не смешивается с mass) |
 | `groups:blocked` | ZSET | Блок групп legacy-потока (qp=0); `BlockGroups` / Reject mass |
 | `qp{N}:groups:blocked` | ZSET | Блок групп потока qp=N (Reject берёт qp из задачи) |
 | `group:{g}:ready` | ZSET | Партиции группы (legacy); score = nextReadyAt |

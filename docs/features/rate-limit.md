@@ -98,7 +98,7 @@ pool.SetExtendGroupBlocksOnly(true) // или consumer.SetExtendGroupBlocksOnly(
 
 ## Как это лежит в Redis
 
-- `queue:{name}:groups` — каталог групп (наличие member)
+- `queue:{name}:groups` / `qp{N}:groups` — каталог групп per-lane (Get обходит только текущий lane)
 - `queue:{name}:groups:blocked` / `qp{N}:groups:blocked` — пауза группы (unlockAt ms); `BlockGroups` пишет в legacy
 - `queue:{name}:blocked` — заблокированные партиции (время разблокировки)
 - готовые группы обходятся порциями со случайного места, без загрузки миллионов партиций в один Lua-вызов

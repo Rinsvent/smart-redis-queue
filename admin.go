@@ -3,6 +3,7 @@ package redisqueue
 import (
 	"context"
 	"fmt"
+	"path"
 	"sort"
 	"strconv"
 	"strings"
@@ -399,7 +400,11 @@ func (a *Admin) groupBlockUnlockAt(ctx context.Context, queueName, group string,
 
 func (a *Admin) groupStatsFromZ(ctx context.Context, queueName string, z redis.Z, nowMs float64, prefs []string) GroupStats {
 	name, _ := z.Member.(string)
-	ready, _ := a.redis.ZCard(ctx, "queue:"+queueName+":group:"+name+":ready").Result()
+	var ready int64
+	for _, pref := range prefs {
+		n, _ := a.redis.ZCard(ctx, "queue:"+queueName+":"+pref+"group:"+name+":ready").Result()
+		ready += n
+	}
 	unlock := a.groupBlockUnlockAt(ctx, queueName, name, prefs)
 	return GroupStats{
 		Name:    name,
@@ -493,71 +498,61 @@ func (a *Admin) bumpPartitionReadyAt(ctx context.Context, queueName, partition s
 	}
 }
 
-// ListGroups — ZSET groups: total=ZCARD; без фильтра ZRANGE 0..limit-1, с фильтром ZSCAN MATCH до limit.
+// ListGroups — union каталогов {pref}groups (legacy + qp lanes).
+// total — число уникальных имён без фильтра; out — страница ≤limit (с фильтром substr).
 func (a *Admin) ListGroups(ctx context.Context, queueName, substr string, limit int) ([]GroupStats, int, error) {
 	if limit <= 0 || limit > MaxListPartitions {
 		limit = MaxListPartitions
 	}
-	groupsKey := "queue:" + queueName + ":groups"
-	n, err := a.redis.ZCard(ctx, groupsKey).Result()
-	if err != nil && err != redis.Nil {
-		return nil, 0, err
-	}
-	total := int(n)
 	nowMs := a.nowMs(ctx)
 	prefs := a.streamPrefs(ctx, queueName)
-
-	var out []GroupStats
-	if substr == "" {
-		if total == 0 {
-			ready, _ := a.redis.ZCard(ctx, "queue:"+queueName+":group:"+DefaultGroup+":ready").Result()
-			if ready > 0 {
-				return []GroupStats{{Name: DefaultGroup, Ready: ready}}, 1, nil
-			}
-			return nil, 0, nil
-		}
-		zs, err := a.redis.ZRangeWithScores(ctx, groupsKey, 0, int64(limit-1)).Result()
+	seen := make(map[string]struct{})
+	var all []string
+	for _, pref := range prefs {
+		groupsKey := "queue:" + queueName + ":" + pref + "groups"
+		zs, err := a.redis.ZRange(ctx, groupsKey, 0, -1).Result()
 		if err != nil && err != redis.Nil {
 			return nil, 0, err
 		}
-		out = make([]GroupStats, 0, len(zs))
-		for _, z := range zs {
-			name, _ := z.Member.(string)
+		for _, name := range zs {
 			if name == "" {
 				continue
 			}
-			out = append(out, a.groupStatsFromZ(ctx, queueName, z, nowMs, prefs))
-		}
-	} else {
-		match := listMatchGlob(substr)
-		seen := make(map[string]struct{}, limit)
-		out = make([]GroupStats, 0, limit)
-		var cursor uint64
-		for len(out) < limit {
-			keys, next, err := a.redis.ZScan(ctx, groupsKey, cursor, match, scanMatchCount).Result()
-			if err != nil {
-				return nil, 0, err
+			if _, ok := seen[name]; ok {
+				continue
 			}
-			// ZScan returns [member, score, member, score, ...]
-			for i := 0; i+1 < len(keys) && len(out) < limit; i += 2 {
-				name := keys[i]
-				if name == "" {
-					continue
-				}
-				if _, ok := seen[name]; ok {
-					continue
-				}
-				seen[name] = struct{}{}
-				score, _ := strconv.ParseFloat(keys[i+1], 64)
-				out = append(out, a.groupStatsFromZ(ctx, queueName, redis.Z{Member: name, Score: score}, nowMs, prefs))
-			}
-			cursor = next
-			if cursor == 0 {
-				break
-			}
+			seen[name] = struct{}{}
+			all = append(all, name)
 		}
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	total := len(all)
+	if total == 0 {
+		ready, _ := a.redis.ZCard(ctx, "queue:"+queueName+":group:"+DefaultGroup+":ready").Result()
+		if ready > 0 {
+			return []GroupStats{{Name: DefaultGroup, Ready: ready}}, 1, nil
+		}
+		return nil, 0, nil
+	}
+	sort.Strings(all)
+	names := all
+	if substr != "" {
+		pat := listMatchGlob(substr)
+		filtered := make([]string, 0, len(all))
+		for _, name := range all {
+			ok, err := path.Match(pat, name)
+			if err == nil && ok {
+				filtered = append(filtered, name)
+			}
+		}
+		names = filtered
+	}
+	if len(names) > limit {
+		names = names[:limit]
+	}
+	out := make([]GroupStats, 0, len(names))
+	for _, name := range names {
+		out = append(out, a.groupStatsFromZ(ctx, queueName, redis.Z{Member: name, Score: 0}, nowMs, prefs))
+	}
 	return out, total, nil
 }
 
@@ -919,8 +914,8 @@ func (a *Admin) returnTaskToQueue(ctx context.Context, queueName, taskID, consum
 	a.redis.ZAdd(ctx, prioritiesKey, redis.Z{Score: priorityNum, Member: priorityStr})
 	a.redis.SAdd(ctx, "queue:"+queueName+":"+pref+"partitions", partition)
 
-	// Get мог снять пустую партицию с groups/ready — восстанавливаем.
-	groupsKey := "queue:" + queueName + ":groups"
+	// Get мог снять пустую партицию с groups/ready — восстанавливаем в lane-каталоге.
+	groupsKey := "queue:" + queueName + ":" + pref + "groups"
 	pgroupsKey := "queue:" + queueName + ":partition:" + partition + ":groups"
 	pgroups, _ := a.redis.SMembers(ctx, pgroupsKey).Result()
 	if len(pgroups) == 0 {

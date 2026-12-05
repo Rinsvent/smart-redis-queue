@@ -217,7 +217,7 @@ _ = consumer.SetRateLimit(&redisqueue.RateLimitConfig{
 Любой слой можно опустить (`nil`). Без `SetRateLimit` — прежний Get без ключей `queue:{q}:rl:*`.  
 Разные внешние API — обычно разные очереди/consumer с разными Rates. Не путать с backpressure по тегу (F3) и с ручным `RejectWithDelay` в handler.
 
-Группы: `queue:{name}:groups` (ZSET) — score `≤ now` = свободна, `> now` = блок; свободные = `ZRANGEBYSCORE -inf now`.  
+Группы: каталог `queue:{name}:groups` / `qp{N}:groups` (per-lane); блоки — `groups:blocked` / `qp{N}:groups:blocked`.  
 Партиции (ordered Reject): `queue:{name}:blocked` — member=partition → unlockAt.  
 Ready группы обходится через `ZRANGE` с random index (не грузит миллионы партиций в Lua разом).  
 Нет свободных групп → Get пуст (обход `partitions` без groups не делается).
@@ -657,7 +657,7 @@ CI (GitHub Actions) на каждый push/PR в `main`: сборка, `go test 
 - `queue:{name}:consumer:{id}:tasks` — in-flight: `taskId → originalScore`
 - `queue:{name}:tag:{tag}` — SET taskId по тегу
 - `queue:{name}:tags:{taskId}` — SET тегов задачи (для точечной чистки)
-- `queue:{name}:groups` — ZSET групп (`≤now` = свободна, `>now` = блок); без qp-префикса
+- `queue:{name}:groups` / `qp{N}:groups` — каталог групп per-lane; `groups:blocked` / `qp{N}:groups:blocked` — пауза
 - `queue:{name}:group:{g}:ready` — ZSET партиций группы (legacy)
 - `queue:{name}:partition:{p}:groups` — SET групп партиции (общее)
 - `queue:{name}:blocked` — ZSET блоков партиций (member=partition → unlockAt ms)
