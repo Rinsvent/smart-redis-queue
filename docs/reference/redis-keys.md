@@ -21,7 +21,7 @@
 | `srq:tasks:{ns}:run:{name}` | HASH | Last-run status / progress mirror |
 
 Префикс очереди: `queue:{name}:…`  
-(Roadmap / major: compact `srq:q:{qid}:…` — см. [`internal/docs/compact-keys-design.md`](../../internal/docs/compact-keys-design.md).)
+(Roadmap / major: compact `srq:q:{qid}:…` — см. [`internal/docs/compact-keys-design.md`](https://github.com/Rinsvent/smart-redis-queue/blob/main/internal/docs/compact-keys-design.md).)
 
 | Ключ | Тип | Назначение |
 |------|-----|------------|
