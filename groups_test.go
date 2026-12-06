@@ -94,6 +94,44 @@ func TestQueue_Groups_MultiGroupAdmission(t *testing.T) {
 	assert.Empty(t, got2)
 }
 
+// TestQueue_Groups_BlockShared_HealsUniqReady — shared+uniq: Block(shared) уводит
+// партиции из due и в uniq-ready (не только admission deny на каждом Get).
+func TestQueue_Groups_BlockShared_HealsUniqReady(t *testing.T) {
+	producer, consumer, rdb := setupTestQueue(t)
+	consumer.SetPrefetchCount(1)
+	ctx := context.Background()
+	q := "test-queue"
+	const shared = "shared"
+	const n = 50
+
+	tasks := make([]*Task, n)
+	for i := 0; i < n; i++ {
+		tasks[i] = &Task{
+			ID: fmt.Sprintf("t%d", i), Partition: fmt.Sprintf("!p%d", i),
+			Groups:  []string{shared, fmt.Sprintf("u%d", i)},
+			Payload: []byte("x"), Scheduled: time.Now().Add(-time.Second),
+		}
+	}
+	require.NoError(t, producer.Publish(ctx, tasks...))
+	require.NoError(t, consumer.BlockGroups(ctx, 30, shared))
+
+	nowMs := float64(time.Now().UnixMilli())
+	dueShared, err := rdb.ZCount(ctx, "queue:"+q+":group:"+shared+":ready", "-inf", fmt.Sprintf("%d", int64(nowMs))).Result()
+	require.NoError(t, err)
+	assert.Equal(t, int64(0), dueShared, "shared ready must leave due after BlockGroups")
+
+	for i := 0; i < n; i++ {
+		uniq := fmt.Sprintf("u%d", i)
+		due, err := rdb.ZCount(ctx, "queue:"+q+":group:"+uniq+":ready", "-inf", fmt.Sprintf("%d", int64(nowMs))).Result()
+		require.NoError(t, err)
+		assert.Equal(t, int64(0), due, "uniq %s ready must leave due", uniq)
+	}
+
+	got, err := consumer.Get(ctx)
+	require.NoError(t, err)
+	assert.Empty(t, got)
+}
+
 // TestQueue_Groups_BlockSurvivesEmptyReady_Remove: Remove последней waiting-задачи
 // чистит ready, но не должен ZREM группу со score > now (rate-limit).
 //

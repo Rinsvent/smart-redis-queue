@@ -536,6 +536,125 @@ func (b *scanTokenBucket) allow() bool {
 	return true
 }
 
+// TestSharedGroupBlock_MultiGroupIdleCPU — у каждой задачи 2 группы: общая + uniq.
+// Block(shared) не должен жечь CPU обходом uniq-ready (admission deny без ready-heal).
+// Регрессия: part-scan класс проблем, но через второй group index.
+func TestSharedGroupBlock_MultiGroupIdleCPU(t *testing.T) {
+	if testing.Short() {
+		t.Skip("load test")
+	}
+	producer, consumer, rdb := setupCPUBenchQueue(t)
+	ctx := context.Background()
+	const (
+		parts    = 1000
+		shared   = "shared"
+		duration = 8 * time.Second
+		workers  = 4
+		pollIdle = 2 * time.Millisecond
+	)
+	tasks := make([]*Task, parts)
+	for i := 0; i < parts; i++ {
+		tasks[i] = &Task{
+			ID:        fmt.Sprintf("m%d", i),
+			Partition: fmt.Sprintf("!p:%d", i),
+			Groups:    []string{shared, fmt.Sprintf("u:%d", i)},
+			Payload:   []byte("x"),
+			Scheduled: time.Now().Add(-time.Second),
+		}
+	}
+	for i := 0; i < len(tasks); i += 100 {
+		j := i + 100
+		if j > len(tasks) {
+			j = len(tasks)
+		}
+		requireNoErr(t, producer.Publish(ctx, tasks[i:j]...))
+	}
+	requireNoErr(t, consumer.BlockGroups(ctx, 3600, shared))
+
+	// Контракт: empty Get; ready и каталог (nextDue) уведены из due.
+	got, err := consumer.Get(ctx)
+	requireNoErr(t, err)
+	if len(got) != 0 {
+		t.Fatalf("want empty Get after Block(%s), got %d", shared, len(got))
+	}
+	nowMs := float64(time.Now().UnixMilli())
+	dueShared, err := rdb.ZCount(ctx, "queue:bench-queue:group:"+shared+":ready", "-inf", fmt.Sprintf("%d", int64(nowMs))).Result()
+	requireNoErr(t, err)
+	if dueShared != 0 {
+		t.Fatalf("shared ready still has %d due partitions after BlockGroups", dueShared)
+	}
+	for _, i := range []int{0, parts / 2, parts - 1} {
+		uniq := fmt.Sprintf("u:%d", i)
+		due, zerr := rdb.ZCount(ctx, "queue:bench-queue:group:"+uniq+":ready", "-inf", fmt.Sprintf("%d", int64(nowMs))).Result()
+		requireNoErr(t, zerr)
+		if due != 0 {
+			t.Fatalf("uniq %s ready still has %d due after Block(shared)", uniq, due)
+		}
+	}
+	dueGroups, err := rdb.ZCount(ctx, "queue:bench-queue:groups", "-inf", fmt.Sprintf("%d", int64(nowMs))).Result()
+	requireNoErr(t, err)
+	if dueGroups > 5 {
+		t.Fatalf("groups catalog nextDue not parked: %d due members after Block(shared)", dueGroups)
+	}
+
+	_ = rdb.Do(ctx, "CONFIG", "RESETSTAT").Err()
+	cpu0 := readRedisCPU(ctx, rdb)
+	runCtx, cancel := context.WithTimeout(ctx, duration)
+	defer cancel()
+	var gets atomic.Int64
+	var wg sync.WaitGroup
+	start := time.Now()
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			c := NewConsumer(rdb, "bench-queue", fmt.Sprintf("mg-%d", id))
+			defer c.Close()
+			c.SetPrefetchCount(1)
+			for runCtx.Err() == nil {
+				batch, gerr := c.Get(runCtx)
+				if gerr != nil {
+					continue
+				}
+				gets.Add(1)
+				if len(batch) != 0 {
+					t.Errorf("idle Get returned %d tasks under Block(%s)", len(batch), shared)
+					return
+				}
+				select {
+				case <-runCtx.Done():
+					return
+				case <-time.After(pollIdle):
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	sec := time.Since(start).Seconds()
+	cpu1 := readRedisCPU(ctx, rdb)
+	cpuSec := (cpu1.sys + cpu1.user) - (cpu0.sys + cpu0.user)
+	if cpuSec < 0 {
+		cpuSec = 0
+	}
+	redisCPUMilli := cpuSec / sec * 1000
+	stats, _ := rdb.Info(ctx, "commandstats").Result()
+	evalCalls, evalUsec := parseEvalUsec(stats)
+	avgEval := 0.0
+	if evalCalls > 0 {
+		avgEval = float64(evalUsec) / float64(evalCalls)
+	}
+	t.Logf("shared+uniq Block(shared): redis_cpu=%.0fm avg_EVAL_us=%.0f gets=%d (%.0f/s)",
+		redisCPUMilli, avgEval, gets.Load(), float64(gets.Load())/sec)
+
+	// Абсолюты: сопоставимо с single-group Block (~200m / ~110µs), не с part-scan (~850m / ~500µs).
+	if avgEval >= 250 {
+		t.Fatalf("idle EVAL too expensive under shared block + uniq groups: avg_us=%.0f (want <250)", avgEval)
+	}
+	if redisCPUMilli >= 400 {
+		t.Fatalf("Redis CPU burn under shared block + uniq groups: %.0fm (want <400)", redisCPUMilli)
+	}
+}
+
 // TestBlockedGroupGet_SlowlogBudget — алерт на «Get 77ms» класс проблем.
 // По умолчанию бюджет 20ms; SRQ_BENCH_STRICT=1 → 5ms.
 func TestBlockedGroupGet_SlowlogBudget(t *testing.T) {

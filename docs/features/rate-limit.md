@@ -101,8 +101,9 @@ pool.SetExtendGroupBlocksOnly(true) // или consumer.SetExtendGroupBlocksOnly(
 
 ## Как это лежит в Redis
 
-- `queue:{name}:groups` / `qp{N}:groups` — каталог групп per-lane (Get обходит только текущий lane)
+- `queue:{name}:groups` / `qp{N}:groups` — каталог per-lane; **score = nextDue** (min `group:ready`), не блок
 - `queue:{name}:groups:blocked` / `qp{N}:groups:blocked` — пауза группы (unlockAt ms); `BlockGroups` пишет в legacy
+- `queue:{name}:group:{g}:ready` / `qp{N}:…` — партиции группы; score = nextReadyAt
 - `queue:{name}:blocked` — заблокированные партиции (время разблокировки)
 - готовые группы обходятся порциями со случайного места, без загрузки миллионов партиций в один Lua-вызов
 - свободных групп нет — Get пустой

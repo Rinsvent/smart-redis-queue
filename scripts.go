@@ -68,6 +68,8 @@ end
 local function add_tasks_to_queue(queueName, taskCount, taskBase)
 	local blockedKey = "queue:" .. queueName .. ":blocked"
 	local queuePrioritiesKey = "queue:" .. queueName .. ":priorities"
+	local tPub = redis.call('TIME')
+	local pubNowMs = tPub[1] * 1000 + math.floor(tPub[2] / 1000)
 
 	local function qpPrefix(qp)
 		qp = tonumber(qp) or 0
@@ -77,6 +79,23 @@ local function add_tasks_to_queue(queueName, taskCount, taskBase)
 
 	local function laneGroupsKey(pref)
 		return "queue:" .. queueName .. ":" .. pref .. "groups"
+	end
+
+	-- Каталог score = nextDue группы (min ready). Block — отдельно в groups:blocked.
+	local function refreshGroupCatalogScore(pref, group)
+		local gk = laneGroupsKey(pref)
+		local rkey = "queue:" .. queueName .. ":" .. pref .. "group:" .. group .. ":ready"
+		local due = redis.call('ZCOUNT', rkey, '-inf', pubNowMs)
+		if due > 0 then
+			redis.call('ZADD', gk, 0, group)
+			return
+		end
+		local nxt = redis.call('ZRANGEBYSCORE', rkey, '(' .. pubNowMs, '+inf', 'WITHSCORES', 'LIMIT', 0, 1)
+		if #nxt >= 2 then
+			redis.call('ZADD', gk, tonumber(nxt[2]), group)
+		elseif not redis.call('ZSCORE', gk, group) then
+			redis.call('ZADD', gk, 0, group)
+		end
 	end
 
 	local function ensureGroup(pref, group)
@@ -130,6 +149,7 @@ local function add_tasks_to_queue(queueName, taskCount, taskBase)
 			local g = pgroups[gi]
 			ensureGroup(pref, g)
 			touchGroupReady(pref, g, partitionCode, readyAt)
+			refreshGroupCatalogScore(pref, g)
 		end
 	end
 
@@ -198,6 +218,7 @@ local function add_tasks_to_queue(queueName, taskCount, taskBase)
 						hasGroup = true
 						ensureGroup(pref, group)
 						touchGroupReady(pref, group, partitionCode, scheduled)
+						refreshGroupCatalogScore(pref, group)
 						redis.call('SADD', partGroupsKey, group)
 					end
 				end
@@ -205,6 +226,7 @@ local function add_tasks_to_queue(queueName, taskCount, taskBase)
 			if not hasGroup then
 				ensureGroup(pref, "_default")
 				touchGroupReady(pref, "_default", partitionCode, scheduled)
+				refreshGroupCatalogScore(pref, "_default")
 				redis.call('SADD', partGroupsKey, "_default")
 			end
 			addedCount = addedCount + 1
@@ -627,14 +649,14 @@ local function partitionBlockedUntil(partition)
 	return nil
 end
 
--- Блоки текущего lane; при смене currentPref — заменить (не копить с верхних qp).
+-- Блоки текущего lane; value = unlockAt ms (не bool). При смене currentPref — заменить.
 local blockedGroups = {}
 local function reloadLaneBlockedGroups()
 	blockedGroups = {}
 	local streamBlockedKey = "queue:" .. queueName .. ":" .. currentPref .. "groups:blocked"
-	local streamList = redis.call('ZRANGEBYSCORE', streamBlockedKey, '(' .. now, '+inf')
-	for gi = 1, #streamList do
-		blockedGroups[streamList[gi]] = true
+	local streamList = redis.call('ZRANGEBYSCORE', streamBlockedKey, '(' .. now, '+inf', 'WITHSCORES')
+	for gi = 1, #streamList, 2 do
+		blockedGroups[streamList[gi]] = tonumber(streamList[gi + 1])
 	end
 end
 reloadLaneBlockedGroups()
@@ -651,10 +673,20 @@ local function setPartitionReadyAt(pref, partition, readyAt)
 	local gk = laneGroupsKey(pref)
 	for gi = 1, #pgroups do
 		local g = pgroups[gi]
-		if not redis.call('ZSCORE', gk, g) then
-			redis.call('ZADD', gk, 0, g)
-		end
 		redis.call('ZADD', "queue:" .. queueName .. ":" .. pref .. "group:" .. g .. ":ready", readyAt, partition)
+		-- каталог = nextDue (производный от ready), не «всегда 0»
+		local rkey = "queue:" .. queueName .. ":" .. pref .. "group:" .. g .. ":ready"
+		local due = redis.call('ZCOUNT', rkey, '-inf', now)
+		if due > 0 then
+			redis.call('ZADD', gk, 0, g)
+		else
+			local nxt = redis.call('ZRANGEBYSCORE', rkey, '(' .. now, '+inf', 'WITHSCORES', 'LIMIT', 0, 1)
+			if #nxt >= 2 then
+				redis.call('ZADD', gk, tonumber(nxt[2]), g)
+			elseif not redis.call('ZSCORE', gk, g) then
+				redis.call('ZADD', gk, 0, g)
+			end
+		end
 	end
 end
 
@@ -824,14 +856,14 @@ local function rlCheckRates(keyPrefix, rates)
 	return true, 0
 end
 
--- Admission: partition в blocked (ZSCORE), или любая группа в blockedGroups
+-- Admission: partition в blocked (ZSCORE), или любая группа в blockedGroups (unlockAt)
 local function isAdmissionBlocked(partition)
 	if partitionBlockedUntil(partition) then
 		return true
 	end
 	local pgroups = redis.call('SMEMBERS', "queue:" .. queueName .. ":partition:" .. partition .. ":groups")
 	if #pgroups == 0 then
-		return blockedGroups["_default"] == true
+		return blockedGroups["_default"] ~= nil
 	end
 	for gi = 1, #pgroups do
 		if blockedGroups[pgroups[gi]] then
@@ -839,6 +871,22 @@ local function isAdmissionBlocked(partition)
 		end
 	end
 	return false
+end
+
+-- max unlockAt по group-блокам партиции (nil если нет активного)
+local function partitionGroupBlockUntil(partition)
+	local pgroups = redis.call('SMEMBERS', "queue:" .. queueName .. ":partition:" .. partition .. ":groups")
+	if #pgroups == 0 then
+		return blockedGroups["_default"]
+	end
+	local maxU = nil
+	for gi = 1, #pgroups do
+		local u = blockedGroups[pgroups[gi]]
+		if u and (maxU == nil or u > maxU) then
+			maxU = u
+		end
+	end
+	return maxU
 end
 
 local function partitionInAnyLane(partition)
@@ -951,7 +999,7 @@ local function getFromPartition(partition, group)
 						local unlockAt = now + waitMs
 						local streamBlockedKey = "queue:" .. queueName .. ":" .. currentPref .. "groups:blocked"
 						redis.call('ZADD', streamBlockedKey, unlockAt, group)
-						blockedGroups[group] = true
+						blockedGroups[group] = unlockAt
 						return nil
 					end
 				end
@@ -1017,10 +1065,15 @@ local function tryCollectFromPartition(partition, group)
 		return nil
 	end
 	if isAdmissionBlocked(partition) then
-		-- миграция / stale score=0 при active blocked → поднять readyAt
-		local bu = partitionBlockedUntil(partition)
-		if bu then
-			setPartitionReadyAt(currentPref, partition, bu)
+		-- partition blocked и/или group block: увести ready из due, иначе uniq-группы
+		-- той же партиции дают O(N) холостых tryCollect на каждый Get.
+		local readyAt = partitionBlockedUntil(partition)
+		local gu = partitionGroupBlockUntil(partition)
+		if gu and (readyAt == nil or gu > readyAt) then
+			readyAt = gu
+		end
+		if readyAt then
+			setPartitionReadyAt(currentPref, partition, readyAt)
 		end
 		return nil
 	end
@@ -1103,7 +1156,8 @@ local function tryReadyGroup(g)
 	end
 end
 
--- Обход групп текущего lane-каталога {currentPref}groups.
+-- Обход групп текущего lane-каталога {currentPref}groups (membership, score 0).
+-- Пауза группы — только groups:blocked; nextReadyAt — только group:ready.
 local function collectOneLane()
 	reloadLaneBlockedGroups()
 	local groupsKey = laneGroupsKey(currentPref)
@@ -1655,8 +1709,20 @@ end
 if unlockAt ~= nil and needsLockUnlock and unlockAt > readyAt then
 	readyAt = unlockAt
 end
+local groupsKey = "queue:" .. queueName .. ":" .. pref .. "groups"
 for gi = 1, #pgroups do
-	redis.call('ZADD', "queue:" .. queueName .. ":" .. pref .. "group:" .. pgroups[gi] .. ":ready", readyAt, partitionCode)
+	local g = pgroups[gi]
+	redis.call('ZADD', "queue:" .. queueName .. ":" .. pref .. "group:" .. g .. ":ready", readyAt, partitionCode)
+	local rkey = "queue:" .. queueName .. ":" .. pref .. "group:" .. g .. ":ready"
+	local due = redis.call('ZCOUNT', rkey, '-inf', blockNowMs)
+	if due > 0 then
+		redis.call('ZADD', groupsKey, 0, g)
+	else
+		local nxt = redis.call('ZRANGEBYSCORE', rkey, '(' .. blockNowMs, '+inf', 'WITHSCORES', 'LIMIT', 0, 1)
+		if #nxt >= 2 then
+			redis.call('ZADD', groupsKey, tonumber(nxt[2]), g)
+		end
+	end
 end
 end
 
@@ -1716,9 +1782,9 @@ local unlockAt = math.floor(nowMs + waitTime * 1000)
 local groupsKey = "queue:" .. queueName .. ":groups"
 local blockKey = "queue:" .. queueName .. ":groups:blocked"
 local n = 0
+local touchedGroups = {}
 for group in string.gmatch(groupsStr, "[^#]+") do
 	if group ~= "" then
-		-- каталог groups: держим member (score 0), если ещё нет
 		if not redis.call('ZSCORE', groupsKey, group) then
 			redis.call('ZADD', groupsKey, 0, group)
 		end
@@ -1727,7 +1793,37 @@ for group in string.gmatch(groupsStr, "[^#]+") do
 		else
 			redis.call('ZADD', blockKey, unlockAt, group)
 		end
+		-- Eager: ready→unlockAt во всех group:ready партиции; каталог = nextDue от ready.
+		local readyKey = "queue:" .. queueName .. ":group:" .. group .. ":ready"
+		local parts = redis.call('ZRANGE', readyKey, 0, -1)
+		for pi = 1, #parts do
+			local partition = parts[pi]
+			local pgroups = redis.call('SMEMBERS', "queue:" .. queueName .. ":partition:" .. partition .. ":groups")
+			if #pgroups == 0 then
+				pgroups = {"_default"}
+			end
+			for gi = 1, #pgroups do
+				local g2 = pgroups[gi]
+				touchedGroups[g2] = true
+				local cur = redis.call('ZSCORE', "queue:" .. queueName .. ":group:" .. g2 .. ":ready", partition)
+				if (not cur) or (tonumber(cur) < unlockAt) then
+					redis.call('ZADD', "queue:" .. queueName .. ":group:" .. g2 .. ":ready", unlockAt, partition)
+				end
+			end
+		end
 		n = n + 1
+	end
+end
+for g2, _ in pairs(touchedGroups) do
+	local rkey = "queue:" .. queueName .. ":group:" .. g2 .. ":ready"
+	local due = redis.call('ZCOUNT', rkey, '-inf', nowMs)
+	if due > 0 then
+		redis.call('ZADD', groupsKey, 0, g2)
+	else
+		local nxt = redis.call('ZRANGEBYSCORE', rkey, '(' .. nowMs, '+inf', 'WITHSCORES', 'LIMIT', 0, 1)
+		if #nxt >= 2 then
+			redis.call('ZADD', groupsKey, tonumber(nxt[2]), g2)
+		end
 	end
 end
 return n

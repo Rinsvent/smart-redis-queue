@@ -58,10 +58,9 @@ func TestQueue_BlockGroups_DoesNotBlockOtherQP(t *testing.T) {
 
 	score, err := rdb.ZScore(ctx, "queue:"+q+":groups:blocked", group).Result()
 	require.NoError(t, err)
-	assert.Greater(t, score, float64(time.Now().UnixMilli()))
-	gScore, err := rdb.ZScore(ctx, "queue:"+q+":groups", group).Result()
-	require.NoError(t, err)
-	assert.LessOrEqual(t, gScore, float64(time.Now().UnixMilli()), "catalog groups stays free")
+	assert.Greater(t, score, float64(time.Now().UnixMilli()), "пауза в groups:blocked")
+	// Каталог groups может стать nextDue=unlockAt после ready-bump — это не блок, а индекс обхода.
+	// Блок для admission — только groups:blocked; qp-lane свой каталог не трогаем.
 
 	got, err := consumer.Get(ctx)
 	require.NoError(t, err)

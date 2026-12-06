@@ -672,16 +672,27 @@ func (a *Admin) UnblockPartition(ctx context.Context, queueName, partition strin
 }
 
 // bumpPartitionReadyAt — обновить ready score, если партиция уже member в group ready.
+// Каталог {pref}groups синхронизируем как nextDue (min ready), не как block.
 func (a *Admin) bumpPartitionReadyAt(ctx context.Context, queueName, partition string, readyAt float64) {
 	pgroups, _ := a.redis.SMembers(ctx, "queue:"+queueName+":partition:"+partition+":groups").Result()
 	if len(pgroups) == 0 {
 		pgroups = []string{DefaultGroup}
 	}
+	nowMs := a.nowMs(ctx)
 	for _, pref := range a.streamPrefs(ctx, queueName) {
 		for _, g := range pgroups {
 			key := "queue:" + queueName + ":" + pref + "group:" + g + ":ready"
 			if _, err := a.redis.ZScore(ctx, key, partition).Result(); err == nil {
 				_ = a.redis.ZAdd(ctx, key, redis.Z{Score: readyAt, Member: partition}).Err()
+				catalog := "queue:" + queueName + ":" + pref + "groups"
+				due, _ := a.redis.ZCount(ctx, key, "-inf", fmt.Sprintf("%d", int64(nowMs))).Result()
+				if due > 0 {
+					_ = a.redis.ZAdd(ctx, catalog, redis.Z{Score: 0, Member: g}).Err()
+				} else if next, err := a.redis.ZRangeByScoreWithScores(ctx, key, &redis.ZRangeBy{
+					Min: "(" + fmt.Sprintf("%d", int64(nowMs)), Max: "+inf", Offset: 0, Count: 1,
+				}).Result(); err == nil && len(next) > 0 {
+					_ = a.redis.ZAdd(ctx, catalog, redis.Z{Score: next[0].Score, Member: g}).Err()
+				}
 			}
 		}
 	}

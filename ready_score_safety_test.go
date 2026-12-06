@@ -105,7 +105,9 @@ func TestSafety_BlockGroups_DoesNotDropTasks(t *testing.T) {
 		&Task{ID: "a", Partition: "!a", Groups: []string{"g"}, Payload: []byte("1"), Scheduled: time.Now().Add(-time.Second)},
 		&Task{ID: "b", Partition: "!b", Groups: []string{"g"}, Payload: []byte("2"), Scheduled: time.Now().Add(-time.Second)},
 	))
-	require.NoError(t, consumer.BlockGroups(ctx, 30, "g"))
+	// Короткий block: BlockGroups уводит ready→unlockAt; после срока и blocked, и ready снова due.
+	// Голый ZRem groups:blocked без сброса ready — неполный unblock (так и задумано).
+	require.NoError(t, consumer.BlockGroups(ctx, 0.25, "g"))
 
 	for i := 0; i < 10; i++ {
 		got, err := consumer.Get(ctx)
@@ -121,15 +123,19 @@ func TestSafety_BlockGroups_DoesNotDropTasks(t *testing.T) {
 	_, err = rdb.ZScore(ctx, "queue:"+q+":partition:!b:0", "b").Result()
 	require.NoError(t, err)
 
-	require.NoError(t, rdb.ZRem(ctx, "queue:"+q+":groups:blocked", "g").Err())
-	got, err := consumer.Get(ctx)
-	require.NoError(t, err)
-	require.Len(t, got, 1)
-	require.NoError(t, consumer.Ack(ctx, got[0].ID))
-	got2, err := consumer.Get(ctx)
-	require.NoError(t, err)
-	require.Len(t, got2, 1)
-	require.NoError(t, consumer.Ack(ctx, got2[0].ID))
+	require.Eventually(t, func() bool {
+		got, gerr := consumer.Get(ctx)
+		if gerr != nil || len(got) == 0 {
+			return false
+		}
+		require.NoError(t, consumer.Ack(ctx, got[0].ID))
+		got2, gerr := consumer.Get(ctx)
+		if gerr != nil || len(got2) != 1 {
+			return false
+		}
+		require.NoError(t, consumer.Ack(ctx, got2[0].ID))
+		return true
+	}, time.Second, 20*time.Millisecond)
 }
 
 func TestSafety_BlockUnblockPartition_KeepsTask(t *testing.T) {
@@ -272,11 +278,13 @@ func TestSafety_TryReadyGroup_HealDoesNotSkipDue(t *testing.T) {
 	}
 	require.NoError(t, producer.Publish(ctx, tasks...))
 
-	// Stale: score=0 → все due, хотя головы future (как после миграции / баг score).
+	// Stale: ready score=0 → все due, хотя головы future (миграция / баг score).
+	// Каталог тоже due (nextDue), иначе Get не зайдёт в группу.
 	for i := 0; i < n; i++ {
 		part := fmt.Sprintf("!p:%02d", i)
 		require.NoError(t, rdb.ZAdd(ctx, "queue:"+q+":group:"+group+":ready", redis.Z{Score: 0, Member: part}).Err())
 	}
+	require.NoError(t, rdb.ZAdd(ctx, "queue:"+q+":groups", redis.Z{Score: 0, Member: group}).Err())
 	nowMs := float64(time.Now().UnixMilli())
 	if tm, err := rdb.Time(ctx).Result(); err == nil {
 		nowMs = float64(tm.UnixMilli())
