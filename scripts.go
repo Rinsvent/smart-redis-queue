@@ -107,22 +107,55 @@ local function add_tasks_to_queue(queueName, taskCount, taskBase)
 
 	local function partitionBlockedUntil(partition)
 		local s = redis.call('ZSCORE', blockedKey, partition)
-		if s then return tonumber(s) end
+		if s then
+			local n = tonumber(s)
+			if n and n > pubNowMs then return n end
+		end
 		return nil
 	end
 
-	local function effectiveReadyAt(partition, readyAt)
-		local bu = partitionBlockedUntil(partition)
-		if bu and bu > readyAt then return bu end
-		return readyAt
+	local function groupBlockedUntil(pref, group)
+		local s = redis.call('ZSCORE', "queue:" .. queueName .. ":" .. pref .. "groups:blocked", group)
+		if s then
+			local n = tonumber(s)
+			if n and n > pubNowMs then return n end
+		end
+		return nil
+	end
+
+	-- floor = max(partition block, любой groups:blocked у партиции) — publish не должен
+	-- опускать ready ниже активного блока (иначе каталог снова due → idle CPU).
+	local function readyBlockFloor(pref, partition)
+		local floor = partitionBlockedUntil(partition)
+		local pgroups = redis.call('SMEMBERS', "queue:" .. queueName .. ":partition:" .. partition .. ":groups")
+		if #pgroups == 0 then
+			local u = groupBlockedUntil(pref, "_default")
+			if u and (floor == nil or u > floor) then floor = u end
+			return floor
+		end
+		for gi = 1, #pgroups do
+			local u = groupBlockedUntil(pref, pgroups[gi])
+			if u and (floor == nil or u > floor) then floor = u end
+		end
+		return floor
 	end
 
 	local function touchGroupReady(pref, group, partition, readyAt)
-		readyAt = effectiveReadyAt(partition, readyAt)
+		local floor = readyBlockFloor(pref, partition)
+		local gu = groupBlockedUntil(pref, group)
+		if gu and (floor == nil or gu > floor) then floor = gu end
+		if floor and floor > readyAt then readyAt = floor end
 		local key = "queue:" .. queueName .. ":" .. pref .. "group:" .. group .. ":ready"
 		local cur = redis.call('ZSCORE', key, partition)
-		if (not cur) or tonumber(cur) > readyAt then
+		if not cur then
 			redis.call('ZADD', key, readyAt, partition)
+		else
+			local c = tonumber(cur)
+			if readyAt < c then
+				redis.call('ZADD', key, readyAt, partition)
+			elseif floor and c < floor then
+				redis.call('ZADD', key, floor, partition)
+			end
 		end
 	end
 
@@ -669,6 +702,13 @@ local function setPartitionReadyAt(pref, partition, readyAt)
 	local pgroups = redis.call('SMEMBERS', "queue:" .. queueName .. ":partition:" .. partition .. ":groups")
 	if #pgroups == 0 then
 		pgroups = {"_default"}
+	end
+	-- не опускать ready ниже активного group-block (publish/Get self-heal)
+	for gi = 1, #pgroups do
+		local u = blockedGroups[pgroups[gi]]
+		if u and u > readyAt then
+			readyAt = u
+		end
 	end
 	local gk = laneGroupsKey(pref)
 	for gi = 1, #pgroups do
