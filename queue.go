@@ -347,6 +347,8 @@ type Consumer struct {
 	rateLimit                   *RateLimitConfig
 	concurrencyTags             bool // F5: проверка race! в Get / release в Ack·Reject
 	samePartitionBatch          bool
+	continuation                bool
+	continuationCap             int // 0 → DefaultContinuationCap; <0 → без потолка, chain=1 до 256
 	extendGroupBlocksOnly       bool
 	partitionScanBudget         int   // 0→256; <0 → без лимита на группу в Get
 	lastPartitionBudgetHits     int64 // сколько групп сдались по бюджету в последнем Get
@@ -451,6 +453,39 @@ func (c *Consumer) SetCheckDeadConsumerLocksOnGet(cd bool) {
 // Готовых задач в партиции меньше — пачка меньше, без ожидания. По умолчанию выключено.
 func (c *Consumer) SetSamePartitionBatch(enabled bool) {
 	c.samePartitionBatch = enabled
+}
+
+// HeaderChain — поле queue:{name}:headers:{taskId}. "1": после этой части шаг продолжается,
+// "0": часть последняя, слот продолжения после неё снимается. Нет поля — действует ContinuationCap.
+const HeaderChain = "chain"
+
+// DefaultContinuationCap — сколько частей одной партиции слот держит, если у задачи нет HeaderChain=1.
+const DefaultContinuationCap = 32
+
+// SetContinuation включает слот оборванной партиции. Пока у партиции осталась голова,
+// следующий Get берёт её до случайного выбора в той же lane. Токен группы списывается
+// на каждую часть. По умолчанию выключено и от SetSamePartitionBatch не зависит:
+// без пачки из одного чата слот всё равно выбирает партицию, но новая запись
+// появляется только если Get целиком из одной партиции.
+func (c *Consumer) SetContinuation(enabled bool) {
+	c.continuation = enabled
+}
+
+// SetContinuationCap — потолок частей без HeaderChain=1. 0 — DefaultContinuationCap.
+// n < 0 — без этого потолка. HeaderChain=1 держит слот до конца шага, но не дольше 256 частей.
+func (c *Consumer) SetContinuationCap(n int) {
+	c.continuationCap = n
+}
+
+func (c *Consumer) continuationScriptArgs() (flag string, cap int) {
+	if !c.continuation {
+		return "0", 0
+	}
+	cap = c.continuationCap
+	if cap == 0 {
+		cap = DefaultContinuationCap
+	}
+	return "1", cap
 }
 
 // SetExtendGroupBlocksOnly — Reject с blockGroups и BlockGroups только продлевают паузу группы
@@ -668,7 +703,8 @@ func (c *Consumer) Get(ctx context.Context) ([]*Task, error) {
 		bool01(c.checkDeadConsumerLocksOnGet),
 	}
 	args = appendGetRateLimitArgs(args, c.rateLimit)
-	args = append(args, bool01(c.concurrencyTags), bool01(c.samePartitionBatch), c.partitionScanBudget)
+	contFlag, contCap := c.continuationScriptArgs()
+	args = append(args, bool01(c.concurrencyTags), bool01(c.samePartitionBatch), c.partitionScanBudget, contFlag, contCap)
 
 	result, err := script.Run(ctx, c.redis, []string{}, args...).Result()
 
@@ -776,6 +812,7 @@ func (c *Consumer) Reject(ctx context.Context, taskID string, waitTime float64, 
 		groupsStr,
 		bool01(c.concurrencyTags),
 		bool01(c.extendGroupBlocksOnly),
+		bool01(c.continuation),
 	).Result()
 
 	if err != nil {
@@ -828,6 +865,8 @@ type ConsumerPool struct {
 	rateLimit                   *RateLimitConfig
 	concurrencyTags             bool
 	samePartitionBatch          bool
+	continuation                bool
+	continuationCap             int
 	extendGroupBlocksOnly       bool
 	partitionScanBudget         int
 	middlewares                 []HandlerMiddleware
@@ -922,6 +961,16 @@ func (p *ConsumerPool) SetSamePartitionBatch(enabled bool) {
 	p.samePartitionBatch = enabled
 }
 
+// SetContinuation — см. Consumer.SetContinuation.
+func (p *ConsumerPool) SetContinuation(enabled bool) {
+	p.continuation = enabled
+}
+
+// SetContinuationCap — см. Consumer.SetContinuationCap.
+func (p *ConsumerPool) SetContinuationCap(n int) {
+	p.continuationCap = n
+}
+
 // SetExtendGroupBlocksOnly — см. Consumer.SetExtendGroupBlocksOnly.
 func (p *ConsumerPool) SetExtendGroupBlocksOnly(enabled bool) {
 	p.extendGroupBlocksOnly = enabled
@@ -984,6 +1033,8 @@ func (p *ConsumerPool) runConsumer(ctx context.Context, wg *sync.WaitGroup, hand
 		c.rateLimit = p.rateLimit
 		c.concurrencyTags = p.concurrencyTags
 		c.samePartitionBatch = p.samePartitionBatch
+		c.continuation = p.continuation
+		c.continuationCap = p.continuationCap
 		c.extendGroupBlocksOnly = p.extendGroupBlocksOnly
 		c.partitionScanBudget = p.partitionScanBudget
 		c.middlewares = p.middlewares

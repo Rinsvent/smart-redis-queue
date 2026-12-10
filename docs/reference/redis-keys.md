@@ -25,6 +25,10 @@
 | `partition:{p}:groups` | SET | Группы партиции (общее) |
 | `partition:{p}:lock` | STRING | Lock ordered-партиции (общее) |
 | `blocked` | ZSET | Заблокированные партиции |
+| `continue` | ZSET | Слот продолжения legacy-lane: партиция → момент следующей выдачи (ms) |
+| `continue:n` | HASH | Сколько частей партиции уже взято под слотом (legacy) |
+| `qp{N}:continue` | ZSET | Слот продолжения lane qp=N |
+| `qp{N}:continue:n` | HASH | Счётчик частей слота в lane qp=N |
 | `debounce:{id}` | STRING | Флаг in-flight debounce |
 | `race:tags:{id}` | SET | `race!` теги задачи |
 | `race:locks` | HASH | Активные concurrency locks |

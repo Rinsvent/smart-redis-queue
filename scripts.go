@@ -327,6 +327,8 @@ return notAddedItems
 // После rates: ARGV[argIdx] = concurrencyTags ("1" / "0")
 // ARGV[argIdx+1] = samePartition ("1" / "0") — добор prefetch из партиции первой задачи
 // ARGV[argIdx+2] = partitionScanBudget (0→256, <0→без лимита на группу)
+// ARGV[argIdx+3] = continuation ("1" / "0") — слот оборванной партиции до случайного выбора
+// ARGV[argIdx+4] = continuationCap (0→32 при включённом слоте, <0→без потолка)
 // Возвращает: {taskId…, "__srq_pbudget__", hits}
 var getScript = redis.NewScript(`
 local queueName = ARGV[1]
@@ -374,7 +376,16 @@ local partitionScanBudget = tonumber(ARGV[argIdx + 2]) or 0
 if partitionScanBudget == 0 then
 	partitionScanBudget = 256
 end
+local continuation = (ARGV[argIdx + 3] or "") == "1"
+local continuationCap = tonumber(ARGV[argIdx + 4]) or 0
+if continuation and continuationCap == 0 then
+	continuationCap = 32
+end
+-- chain=1 держит слот до конца шага, но не дольше этого числа частей.
+local continuationHardCap = 256
 local partitionBudgetHits = 0
+-- Момент, когда лимит группы/партиции отказал в этом Get. nil — отказа не было.
+local rateLimitStopUntil = nil
 local raceLocksKey = "queue:" .. queueName .. ":race:locks"
 local raceLocks = nil
 local raceSkips = 0
@@ -832,6 +843,7 @@ local function getFromPartition(partition, group)
 					if not ok then
 						-- RL-блок группы только в текущем потоке (не глушим другие qp).
 						local unlockAt = now + waitMs
+						rateLimitStopUntil = unlockAt
 						local streamBlockedKey = "queue:" .. queueName .. ":" .. currentPref .. "groups:blocked"
 						redis.call('ZADD', streamBlockedKey, unlockAt, group)
 						blockedGroups[group] = true
@@ -842,6 +854,7 @@ local function getFromPartition(partition, group)
 					local ok, waitMs = rlCheckRates("queue:" .. queueName .. ":rl:p:" .. partition, pRates)
 					if not ok then
 						local unlockAt = now + waitMs
+						rateLimitStopUntil = unlockAt
 						redis.call('ZADD', blockedKey, unlockAt, partition)
 						setPartitionReadyAt(currentPref, partition, unlockAt)
 						return nil
@@ -945,9 +958,136 @@ local function tryReadyGroup(g)
 	return nil
 end
 
+-- Слот продолжения: партиция → момент, когда её снова брать раньше случайного выбора.
+-- Счётчик частей — рядом, чтобы задача без headers.chain не держала чат дольше потолка.
+local function continueKey()
+	return "queue:" .. queueName .. ":" .. currentPref .. "continue"
+end
+local function continueCountKey()
+	return "queue:" .. queueName .. ":" .. currentPref .. "continue:n"
+end
+local function clearContinuation(partition)
+	redis.call('ZREM', continueKey(), partition)
+	redis.call('HDEL', continueCountKey(), partition)
+end
+local function chainOf(taskId)
+	if taskId == nil or taskId == false or taskId == "" then
+		return nil
+	end
+	local v = redis.call('HGET', "queue:" .. queueName .. ":headers:" .. taskId, "chain")
+	if v == false then
+		return nil
+	end
+	return v
+end
+local function continuationCapped(taken, chain)
+	if not continuation or continuationCap < 0 then
+		return false
+	end
+	if chain == "1" then
+		return taken >= continuationHardCap
+	end
+	return taken >= continuationCap
+end
+local function nextHead(partition)
+	local prioritiesKey = "queue:" .. queueName .. ":" .. currentPref .. "partition:" .. partition .. ":priorities"
+	local priorities = redis.call('ZRANGE', prioritiesKey, 0, -1)
+	local headId, headScore
+	for hp = 1, #priorities do
+		local qk = "queue:" .. queueName .. ":" .. currentPref .. "partition:" .. partition .. ":" .. priorities[hp]
+		local head = redis.call('ZRANGE', qk, 0, 0, 'WITHSCORES')
+		if #head >= 2 then
+			local hs = tonumber(head[2])
+			if headScore == nil or hs < headScore then
+				headScore = hs
+				headId = head[1]
+			end
+		end
+	end
+	return headId, headScore
+end
+local function pinContinuation(partition, headScore)
+	local score = headScore or now
+	if rateLimitStopUntil ~= nil and rateLimitStopUntil > score then
+		score = rateLimitStopUntil
+	end
+	local bu = partitionBlockedUntil(partition)
+	if bu and bu > score then
+		score = bu
+	end
+	if score < now then
+		score = now
+	end
+	redis.call('ZADD', continueKey(), score, partition)
+end
+-- До 8 due-партиций за Get. Отказ лимита сдвигает score и не удаляет запись.
+local function tryContinuations()
+	if not continuation then
+		return nil
+	end
+	local key = continueKey()
+	local due = redis.call('ZRANGEBYSCORE', key, '-inf', now, 'LIMIT', 0, 8)
+	for ci = 1, #due do
+		local partition = due[ci]
+		local pgroups = redis.call('SMEMBERS', "queue:" .. queueName .. ":partition:" .. partition .. ":groups")
+		if #pgroups == 0 then
+			pgroups = {"_default"}
+		end
+		local g = nil
+		local blockedUntil = nil
+		for gi = 1, #pgroups do
+			local candidate = pgroups[gi]
+			if not blockedGroups[candidate] then
+				g = candidate
+				break
+			end
+			local untilMs = redis.call('ZSCORE', "queue:" .. queueName .. ":" .. currentPref .. "groups:blocked", candidate)
+			if untilMs ~= false then
+				local parsed = tonumber(untilMs)
+				if blockedUntil == nil or parsed > blockedUntil then
+					blockedUntil = parsed
+				end
+			end
+		end
+		if g == nil then
+			if blockedUntil ~= nil and blockedUntil > now then
+				redis.call('ZADD', key, blockedUntil, partition)
+			end
+		else
+			rateLimitStopUntil = nil
+			local taskData = tryCollectFromPartition(partition, g)
+			if taskData then
+				lastCollectedGroup = g
+				return taskData
+			end
+			if rateLimitStopUntil ~= nil then
+				redis.call('ZADD', key, rateLimitStopUntil, partition)
+				rateLimitStopUntil = nil
+				return nil
+			end
+			local headId, headScore = nextHead(partition)
+			local bu = partitionBlockedUntil(partition)
+			if bu and (headScore == nil or bu > headScore) then
+				headScore = bu
+			end
+			if headId == nil and (bu == nil or bu <= now) then
+				clearContinuation(partition)
+			elseif headScore ~= nil and headScore > now then
+				redis.call('ZADD', key, headScore, partition)
+			end
+		end
+	end
+	return nil
+end
+
 -- Обход свободных групп в текущем currentPref: ZCOUNT + ZRANGEBYSCORE LIMIT батчами.
+-- Сначала due-слот продолжения этой lane, потом случайный старт.
 local function collectOneLane()
 	reloadLaneBlockedGroups()
+	local continued = tryContinuations()
+	if continued then
+		return continued
+	end
 	for _ = 1, 64 do
 		local n = redis.call('ZCOUNT', groupsKey, '-inf', now)
 		if n == 0 then
@@ -1019,13 +1159,19 @@ end
 
 -- Основной цикл: набираем до prefetchCount задач (4 элемента на задачу: id, partition, payload, rejectCount)
 -- samePartition: первая задача — обычный честный выбор группы и партиции, остальные — только из её партиции (+ тот же qp).
+-- continuation: после пачки из одной партиции хвост закрепляется и следующий Get берёт его до розыгрыша.
 local stickyPartition = nil
 local stickyGroup = nil
 local stickyPref = nil
+local batchPartition = nil
+local batchPref = nil
+local batchMixed = false
+local batchCount = 0
 while #results / 4 < prefetchCount do
 	if raceBudgetExhausted then
 		break
 	end
+	rateLimitStopUntil = nil
 	local taskData
 	if stickyPartition then
 		currentPref = stickyPref or ""
@@ -1041,10 +1187,47 @@ while #results / 4 < prefetchCount do
 		stickyGroup = lastCollectedGroup
 		stickyPref = currentPref
 	end
+	if batchPartition == nil then
+		batchPartition = taskData[2]
+		batchPref = currentPref
+	elseif taskData[2] ~= batchPartition then
+		batchMixed = true
+	end
 	results[#results + 1] = taskData[1]
 	results[#results + 1] = taskData[2]
 	results[#results + 1] = taskData[3]
 	results[#results + 1] = taskData[4]
+	batchCount = batchCount + 1
+	-- Последняя часть шага (chain=0) и потолок не захватывают в эту пачку чужой хвост.
+	if continuation and not batchMixed then
+		currentPref = batchPref or ""
+		local chain = chainOf(taskData[1])
+		local prev = tonumber(redis.call('HGET', continueCountKey(), batchPartition)) or 0
+		if chain == "0" or continuationCapped(prev + batchCount, chain) then
+			break
+		end
+	end
+end
+
+if continuation and batchPartition ~= nil and not batchMixed and partitionHadTask[batchPartition] == true then
+	currentPref = batchPref or ""
+	local countKey = continueCountKey()
+	local prev = tonumber(redis.call('HGET', countKey, batchPartition)) or 0
+	local taken = prev + batchCount
+	redis.call('HSET', countKey, batchPartition, tostring(taken))
+	local lastId = nil
+	for ri = 1, #results, 4 do
+		if results[ri + 1] == batchPartition then
+			lastId = results[ri]
+		end
+	end
+	local chain = chainOf(lastId)
+	local headId, headScore = nextHead(batchPartition)
+	if chain == "0" or headId == nil or continuationCapped(taken, chain) then
+		clearContinuation(batchPartition)
+	else
+		pinContinuation(batchPartition, headScore)
+	end
 end
 
 -- Если мы залочили партицию в рамках этого GET, но не взяли из неё ни одной задачи,
@@ -1223,6 +1406,7 @@ return 1
 // ARGV[5] = blockGroups (g1#g2#..., опционально)
 // ARGV[6] = concurrencyTags ("1" / "0") — F5 release race locks
 // ARGV[7] = extendGroupBlocksOnly ("1" / "0") — пауза группы только продлевается (ZADD GT)
+// ARGV[8] = continuation ("1" / "0") — закрепить ordered-партицию до конца блокировки
 var rejectScript = redis.NewScript(`
 local queueName = ARGV[1]
 local taskId = ARGV[2]
@@ -1231,6 +1415,7 @@ local waitTime = tonumber(ARGV[4]) or 0
 local blockGroupsStr = ARGV[5] or ""
 local concurrencyTags = (ARGV[6] or "") == "1"
 local extendGroupBlocksOnly = (ARGV[7] or "") == "1"
+local continuation = (ARGV[8] or "") == "1"
 
 local consumerTasksKey = "queue:" .. queueName .. ":consumer:" .. consumerId .. ":tasks"
 
@@ -1355,6 +1540,15 @@ if unlockAt ~= nil and needsLockUnlock and unlockAt > readyAt then
 end
 for gi = 1, #pgroups do
 	redis.call('ZADD', "queue:" .. queueName .. ":" .. pref .. "group:" .. pgroups[gi] .. ":ready", readyAt, partitionCode)
+end
+
+-- Оборванный ordered-чат забирает следующий допуск группы, а не ждёт розыгрыша.
+if continuation and needsLockUnlock then
+	local score = nowMs
+	if unlockAt ~= nil and unlockAt > score then
+		score = unlockAt
+	end
+	redis.call('ZADD', "queue:" .. queueName .. ":" .. pref .. "continue", score, partitionCode)
 end
 
 -- Удаляем задачу из hash консьюмера (prefetch)
