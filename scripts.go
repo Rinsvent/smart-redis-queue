@@ -1020,60 +1020,82 @@ local function pinContinuation(partition, headScore)
 	end
 	redis.call('ZADD', continueKey(), score, partition)
 end
--- До 8 due-партиций за Get. Отказ лимита сдвигает score и не удаляет запись.
+local function lockedByOther(partition)
+	if partition:sub(1, 1) ~= "!" then
+		return false
+	end
+	local owner = redis.call('GET', "queue:" .. queueName .. ":partition:" .. partition .. ":lock")
+	if owner == false or owner == consumerId then
+		return false
+	end
+	-- Мёртвый владелец: lock снимет getFromPartition.
+	return not (checkDeadConsumerLocks and redis.call('SISMEMBER', consumersKey, owner) == 0)
+end
+-- До 8 попыток на due-партициях за Get, просмотр — до 64 записей. Отказ лимита сдвигает
+-- score и не удаляет запись. Чужой lock (часть ещё в отправке) тоже сдвигает score и попыткой
+-- не считается: иначе 8 таких записей закрывают слот остальным.
 local function tryContinuations()
 	if not continuation then
 		return nil
 	end
 	local key = continueKey()
-	local due = redis.call('ZRANGEBYSCORE', key, '-inf', now, 'LIMIT', 0, 8)
+	local due = redis.call('ZRANGEBYSCORE', key, '-inf', now, 'LIMIT', 0, 64)
+	local attempts = 0
 	for ci = 1, #due do
 		local partition = due[ci]
-		local pgroups = redis.call('SMEMBERS', "queue:" .. queueName .. ":partition:" .. partition .. ":groups")
-		if #pgroups == 0 then
-			pgroups = {"_default"}
-		end
-		local g = nil
-		local blockedUntil = nil
-		for gi = 1, #pgroups do
-			local candidate = pgroups[gi]
-			if not blockedGroups[candidate] then
-				g = candidate
-				break
-			end
-			local untilMs = redis.call('ZSCORE', "queue:" .. queueName .. ":" .. currentPref .. "groups:blocked", candidate)
-			if untilMs ~= false then
-				local parsed = tonumber(untilMs)
-				if blockedUntil == nil or parsed > blockedUntil then
-					blockedUntil = parsed
-				end
-			end
-		end
-		if g == nil then
-			if blockedUntil ~= nil and blockedUntil > now then
-				redis.call('ZADD', key, blockedUntil, partition)
-			end
+		if lockedByOther(partition) then
+			redis.call('ZADD', key, now + 250, partition)
 		else
-			rateLimitStopUntil = nil
-			local taskData = tryCollectFromPartition(partition, g)
-			if taskData then
-				lastCollectedGroup = g
-				return taskData
-			end
-			if rateLimitStopUntil ~= nil then
-				redis.call('ZADD', key, rateLimitStopUntil, partition)
-				rateLimitStopUntil = nil
+			attempts = attempts + 1
+			if attempts > 8 then
 				return nil
 			end
-			local headId, headScore = nextHead(partition)
-			local bu = partitionBlockedUntil(partition)
-			if bu and (headScore == nil or bu > headScore) then
-				headScore = bu
+			local pgroups = redis.call('SMEMBERS', "queue:" .. queueName .. ":partition:" .. partition .. ":groups")
+			if #pgroups == 0 then
+				pgroups = {"_default"}
 			end
-			if headId == nil and (bu == nil or bu <= now) then
-				clearContinuation(partition)
-			elseif headScore ~= nil and headScore > now then
-				redis.call('ZADD', key, headScore, partition)
+			local g = nil
+			local blockedUntil = nil
+			for gi = 1, #pgroups do
+				local candidate = pgroups[gi]
+				if not blockedGroups[candidate] then
+					g = candidate
+					break
+				end
+				local untilMs = redis.call('ZSCORE', "queue:" .. queueName .. ":" .. currentPref .. "groups:blocked", candidate)
+				if untilMs ~= false then
+					local parsed = tonumber(untilMs)
+					if blockedUntil == nil or parsed > blockedUntil then
+						blockedUntil = parsed
+					end
+				end
+			end
+			if g == nil then
+				if blockedUntil ~= nil and blockedUntil > now then
+					redis.call('ZADD', key, blockedUntil, partition)
+				end
+			else
+				rateLimitStopUntil = nil
+				local taskData = tryCollectFromPartition(partition, g)
+				if taskData then
+					lastCollectedGroup = g
+					return taskData
+				end
+				if rateLimitStopUntil ~= nil then
+					redis.call('ZADD', key, rateLimitStopUntil, partition)
+					rateLimitStopUntil = nil
+					return nil
+				end
+				local headId, headScore = nextHead(partition)
+				local bu = partitionBlockedUntil(partition)
+				if bu and (headScore == nil or bu > headScore) then
+					headScore = bu
+				end
+				if headId == nil and (bu == nil or bu <= now) then
+					clearContinuation(partition)
+				elseif headScore ~= nil and headScore > now then
+					redis.call('ZADD', key, headScore, partition)
+				end
 			end
 		end
 	end

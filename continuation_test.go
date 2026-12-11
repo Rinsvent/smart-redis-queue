@@ -218,3 +218,45 @@ func idsOf(tasks []*Task) []string {
 	}
 	return out
 }
+
+// Часть чата ещё в отправке у другого консьюмера: запись continue уже due, но lock занят.
+// Такие записи не должны занимать попытки Get, иначе свободный хвост уходит в розыгрыш.
+func TestContinuation_LockedChatsDoNotHideFreeRemainder(t *testing.T) {
+	producer, consumer, rdb := setupTestQueue(t)
+	consumer.SetPrefetchCount(1)
+	consumer.SetSamePartitionBatch(true)
+	consumer.SetContinuation(true)
+	ctx := context.Background()
+	base := time.Now().Add(-10 * time.Second)
+	const key = "queue:test-queue:continue"
+
+	// Свободный чат последний и в continue, и в ready: розыгрыш почти никогда его не даст.
+	for i := 0; i < 20; i++ {
+		p := fmt.Sprintf("!p:L%02d", i)
+		publishContinuation(t, producer, fmt.Sprintf("L%d", i), p, "g", base)
+		require.NoError(t, rdb.Set(ctx, "queue:test-queue:partition:"+p+":lock", "other-consumer", 0).Err())
+		require.NoError(t, rdb.ZAdd(ctx, key, redis.Z{Score: float64(base.UnixMilli() + int64(i)), Member: p}).Err())
+	}
+	for i := 0; i < 100; i++ {
+		publishContinuation(t, producer, fmt.Sprintf("b%d", i), fmt.Sprintf("!p:b%03d", i), "g", base)
+	}
+	publishContinuation(t, producer, "z2", "!p:z", "g", base)
+	require.NoError(t, rdb.ZAdd(ctx, key, redis.Z{Score: float64(base.UnixMilli() + 100), Member: "!p:z"}).Err())
+
+	got, err := consumer.Get(ctx)
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	require.Equal(t, "z2", got[0].ID)
+
+	score, err := rdb.ZScore(ctx, key, "!p:L00").Result()
+	require.NoError(t, err, "залоченный чат остаётся в слоте")
+	require.Greater(t, score, float64(base.UnixMilli()+100), "score сдвинут вперёд")
+
+	// Lock снят — чат снова берётся через слот.
+	require.NoError(t, rdb.Del(ctx, "queue:test-queue:partition:!p:L00:lock").Err())
+	require.NoError(t, rdb.ZAdd(ctx, key, redis.Z{Score: float64(base.UnixMilli()), Member: "!p:L00"}).Err())
+	got, err = consumer.Get(ctx)
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	require.Equal(t, "L0", got[0].ID)
+}
