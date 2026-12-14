@@ -467,6 +467,8 @@ const DefaultContinuationCap = 32
 // на каждую часть. По умолчанию выключено и от SetSamePartitionBatch не зависит:
 // без пачки из одного чата слот всё равно выбирает партицию, но новая запись
 // появляется только если Get целиком из одной партиции.
+// Reject держит слот, только если часть шага уже подтверждена (Ack): чат, у которого
+// отложили первую часть, ждёт на общих основаниях.
 func (c *Consumer) SetContinuation(enabled bool) {
 	c.continuation = enabled
 }
@@ -778,6 +780,7 @@ func (c *Consumer) Ack(ctx context.Context, taskID string, idempotencyTtl time.D
 		c.consumerID,
 		idempotencyTtl.Seconds(),
 		bool01(c.concurrencyTags),
+		bool01(c.continuation),
 	).Result()
 
 	if err != nil {
