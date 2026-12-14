@@ -180,6 +180,13 @@ func TestQueue_Get_CleansEmptyPartitionIndexes(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, got, 1)
 
+	// Пока задача в работе, группы партиции нужны её Reject — Get их не трогает.
+	inFlight, err := consumer.Get(ctx)
+	require.NoError(t, err)
+	assert.Empty(t, inFlight)
+	assert.Equal(t, []string{"conn"}, rdb.SMembers(ctx, "queue:"+q+":partition:!c:1:groups").Val())
+	require.NoError(t, consumer.Ack(ctx, got[0].ID, 0))
+
 	// Индексы чистятся лениво на следующем Get (found=false → removePartitionFromIndexes).
 	got2, err := consumer.Get(ctx)
 	require.NoError(t, err)
@@ -193,8 +200,6 @@ func TestQueue_Get_CleansEmptyPartitionIndexes(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, int64(0), n)
 	assert.False(t, rdb.SIsMember(ctx, "queue:"+q+":partitions", "!c:1").Val())
-
-	require.NoError(t, consumer.Ack(ctx, got[0].ID, 0))
 }
 
 func TestQueue_Ping_RestoresDeadConsumerTaskWithGroups(t *testing.T) {

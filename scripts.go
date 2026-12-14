@@ -758,7 +758,18 @@ local function groupStreamBlocked(g)
 	return false
 end
 
+-- Пустая ordered-партиция, чьи задачи ещё в работе у этого консьюмера, остаётся в индексах:
+-- без partition:groups её Reject и ping вернули бы партицию в _default. Уберёт её первый Get после Ack.
+-- Чужие задачи сюда не доходят: партиция под чужим lock отсекается раньше.
+-- EXISTS на :lock не подходит: Get сам берёт lock до очистки.
 local function removePartitionFromIndexes(partition)
+	if partition:sub(1, 1) == "!" then
+		local inFlight = redis.call('GET', "queue:" .. queueName .. ":consumer:" .. consumerId .. ":partition:" .. partition .. ":count")
+		if inFlight and tonumber(inFlight) > 0 then
+			deferPartition(partition)
+			return
+		end
+	end
 	local partitionsKey = "queue:" .. queueName .. ":" .. currentPref .. "partitions"
 	redis.call('SREM', partitionsKey, partition)
 	local pgroups = redis.call('SMEMBERS', "queue:" .. queueName .. ":partition:" .. partition .. ":groups")
@@ -1961,10 +1972,24 @@ local function partitionInAnyLane(part)
 	return false
 end
 
+-- Другая задача ordered-партиции в работе: индексы и partition:groups нужны её Reject и ping.
+-- Пустую партицию уберёт первый Get после Ack.
+local function partitionInFlight(part)
+	if part:sub(1, 1) ~= "!" then
+		return false
+	end
+	local owner = redis.call('GET', "queue:" .. queueName .. ":partition:" .. part .. ":lock")
+	if owner == false then
+		return false
+	end
+	local count = redis.call('GET', "queue:" .. queueName .. ":consumer:" .. owner .. ":partition:" .. part .. ":count")
+	return count ~= false and tonumber(count) > 0
+end
+
 local prioritiesKey = "queue:" .. queueName .. ":" .. pref .. "partition:" .. partition .. ":priorities"
 if redis.call('ZCARD', queueKey) == 0 then
 	redis.call('ZREM', prioritiesKey, priority)
-	if redis.call('ZCARD', prioritiesKey) == 0 then
+	if redis.call('ZCARD', prioritiesKey) == 0 and not partitionInFlight(partition) then
 		redis.call('SREM', "queue:" .. queueName .. ":" .. pref .. "partitions", partition)
 		local t = redis.call('TIME')
 		local nowMs = t[1] * 1000 + math.floor(t[2] / 1000)
@@ -2085,6 +2110,20 @@ local function partitionInAnyLane(part)
 	return false
 end
 
+-- Другая задача ordered-партиции в работе: индексы и partition:groups нужны её Reject и ping.
+-- Пустую партицию уберёт первый Get после Ack.
+local function partitionInFlight(part)
+	if part:sub(1, 1) ~= "!" then
+		return false
+	end
+	local owner = redis.call('GET', "queue:" .. queueName .. ":partition:" .. part .. ":lock")
+	if owner == false then
+		return false
+	end
+	local count = redis.call('GET', "queue:" .. queueName .. ":consumer:" .. owner .. ":partition:" .. part .. ":count")
+	return count ~= false and tonumber(count) > 0
+end
+
 local function removeOne(taskId)
 	local payloadKey = "queue:" .. queueName .. ":payload:" .. taskId
 	local partitionKey = "queue:" .. queueName .. ":partition:" .. taskId
@@ -2120,7 +2159,7 @@ local function removeOne(taskId)
 	local prioritiesKey = "queue:" .. queueName .. ":" .. pref .. "partition:" .. partition .. ":priorities"
 	if redis.call('ZCARD', queueKey) == 0 then
 		redis.call('ZREM', prioritiesKey, priority)
-		if redis.call('ZCARD', prioritiesKey) == 0 then
+		if redis.call('ZCARD', prioritiesKey) == 0 and not partitionInFlight(partition) then
 			redis.call('SREM', "queue:" .. queueName .. ":" .. pref .. "partitions", partition)
 			local t = redis.call('TIME')
 			local nowMs = t[1] * 1000 + math.floor(t[2] / 1000)
