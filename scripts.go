@@ -1274,12 +1274,14 @@ return results
 // ARGV[3] = consumer ID
 // ARGV[4] = idempotencyTtl seconds
 // ARGV[5] = concurrencyTags ("1" / "0") — F5 release race locks
+// ARGV[6] = continuation ("1" / "0") — отметить, что шаг ordered-партиции начат
 var ackScript = redis.NewScript(`
 local queueName = ARGV[1]
 local taskId = ARGV[2]
 local consumerId = ARGV[3]
 local idempotencyTtl = tonumber(ARGV[4])
 local concurrencyTags = (ARGV[5] or "") == "1"
+local continuation = (ARGV[6] or "") == "1"
 
 -- Формируем ключи
 local payloadKey = "queue:" .. queueName .. ":payload:" .. taskId
@@ -1318,9 +1320,11 @@ end
 local partitionCode = redis.call('GET', partitionKey) or "base"
 
 -- :count / :lock только для ordered (!)
+local inFlight = 0
 if partitionCode:sub(1, 1) == "!" then
 	local consumerPartitionCountKey = "queue:" .. queueName .. ":consumer:" .. consumerId .. ":partition:" .. partitionCode .. ":count"
 	local consumerPartitionCount = redis.call('DECR', consumerPartitionCountKey) or 0
+	inFlight = consumerPartitionCount
 	if consumerPartitionCount <= 0 then
 		redis.call('DEL', consumerPartitionCountKey)
 		local partitionLockKey = "queue:" .. queueName .. ":partition:" .. partitionCode .. ":lock"
@@ -1388,6 +1392,37 @@ if isDebounce then
 	end
 end
 
+-- Слот продолжения: часть ушла, дальше Reject этой партиции держит слот (continue:started).
+-- Отметка снимается на последней части (chain=0) и когда за ушедшей частью ничего нет:
+-- ни в очереди, ни у этого консьюмера.
+if continuation and partitionCode:sub(1, 1) == "!" then
+	local qp = tonumber(redis.call('GET', "queue:" .. queueName .. ":qpriority:" .. taskId) or "0") or 0
+	local pref = ""
+	if qp > 0 then
+		pref = "qp" .. tostring(qp) .. ":"
+	end
+	local started = false
+	if redis.call('HGET', "queue:" .. queueName .. ":headers:" .. taskId, "chain") ~= "0" then
+		started = inFlight > 0
+		if not started then
+			local partitionPrefix = "queue:" .. queueName .. ":" .. pref .. "partition:" .. partitionCode .. ":"
+			local priorities = redis.call('ZRANGE', partitionPrefix .. "priorities", 0, -1)
+			for pi = 1, #priorities do
+				if redis.call('ZCARD', partitionPrefix .. priorities[pi]) > 0 then
+					started = true
+					break
+				end
+			end
+		end
+	end
+	local startedKey = "queue:" .. queueName .. ":" .. pref .. "continue:started"
+	if started then
+		redis.call('SADD', startedKey, partitionCode)
+	else
+		redis.call('SREM', startedKey, partitionCode)
+	end
+end
+
 -- Удаляем payload, ключ партиции и reject_count
 if idempotencyTtl > 0 then
 	redis.call('SET', payloadKey, '0')
@@ -1428,7 +1463,7 @@ return 1
 // ARGV[5] = blockGroups (g1#g2#..., опционально)
 // ARGV[6] = concurrencyTags ("1" / "0") — F5 release race locks
 // ARGV[7] = extendGroupBlocksOnly ("1" / "0") — пауза группы только продлевается (ZADD GT)
-// ARGV[8] = continuation ("1" / "0") — закрепить ordered-партицию до конца блокировки
+// ARGV[8] = continuation ("1" / "0") — закрепить начатую ordered-партицию до конца блокировки
 var rejectScript = redis.NewScript(`
 local queueName = ARGV[1]
 local taskId = ARGV[2]
@@ -1564,13 +1599,27 @@ for gi = 1, #pgroups do
 	redis.call('ZADD', "queue:" .. queueName .. ":" .. pref .. "group:" .. pgroups[gi] .. ":ready", readyAt, partitionCode)
 end
 
--- Оборванный ordered-чат забирает следующий допуск группы, а не ждёт розыгрыша.
+-- Начатый ordered-чат (часть шага уже ушла) забирает следующий допуск группы, а не ждёт
+-- розыгрыша. Неначатый слот не занимает: иначе под лимитом группы слоты держат все её чаты,
+-- и начатый ждёт их общей очереди.
 if continuation and needsLockUnlock then
-	local score = nowMs
-	if unlockAt ~= nil and unlockAt > score then
-		score = unlockAt
+	local continueKey = "queue:" .. queueName .. ":" .. pref .. "continue"
+	local continueCountKey = continueKey .. ":n"
+	if redis.call('SISMEMBER', continueKey .. ":started", partitionCode) == 1 then
+		local score = nowMs
+		if unlockAt ~= nil and unlockAt > score then
+			score = unlockAt
+		end
+		redis.call('ZADD', continueKey, score, partitionCode)
+		-- Get уже посчитал часть, которая не ушла: повторы не должны выбирать потолок.
+		if redis.call('HEXISTS', continueCountKey, partitionCode) == 1
+			and redis.call('HINCRBY', continueCountKey, partitionCode, -1) <= 0 then
+			redis.call('HDEL', continueCountKey, partitionCode)
+		end
+	else
+		redis.call('ZREM', continueKey, partitionCode)
+		redis.call('HDEL', continueCountKey, partitionCode)
 	end
-	redis.call('ZADD', "queue:" .. queueName .. ":" .. pref .. "continue", score, partitionCode)
 end
 
 -- Удаляем задачу из hash консьюмера (prefetch)

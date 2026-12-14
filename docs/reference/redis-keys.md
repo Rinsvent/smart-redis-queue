@@ -27,8 +27,10 @@
 | `blocked` | ZSET | Заблокированные партиции |
 | `continue` | ZSET | Слот продолжения legacy-lane: партиция → момент следующей выдачи (ms) |
 | `continue:n` | HASH | Сколько частей партиции уже взято под слотом (legacy) |
+| `continue:started` | SET | Ordered-партиции, у которых часть шага уже подтверждена: их Reject держит слот (legacy) |
 | `qp{N}:continue` | ZSET | Слот продолжения lane qp=N |
 | `qp{N}:continue:n` | HASH | Счётчик частей слота в lane qp=N |
+| `qp{N}:continue:started` | SET | Начатые партиции lane qp=N |
 | `debounce:{id}` | STRING | Флаг in-flight debounce |
 | `race:tags:{id}` | SET | `race!` теги задачи |
 | `race:locks` | HASH | Активные concurrency locks |
